@@ -1,0 +1,1870 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>几乎不可战胜的对手 · 五子棋 AI（极大极小 + Alpha-Beta 剪枝）</title>
+<style>
+/* 五子棋 AI · 界面样式 */
+:root {
+  --bg: #0d1015;
+  --card: #171c25;
+  --card-border: #232b38;
+  --text: #e9ecf2;
+  --muted: #93a0b4;
+  --accent: #e9b15c;
+  --accent-2: #f5cd88;
+  --green: #63d08e;
+  --red: #e8695f;
+  --radius: 16px;
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(1200px 700px at 15% -10%, #1d2533 0%, transparent 60%),
+    radial-gradient(900px 600px at 110% 10%, #2a1f14 0%, transparent 55%),
+    var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app {
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 28px 24px 40px;
+}
+
+/* ---------- 顶部 ---------- */
+.hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 22px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.logo {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+  font-weight: 800;
+  color: #221607;
+  background: linear-gradient(135deg, #f5cd88, #d18b34);
+  box-shadow: 0 6px 20px rgba(233, 177, 92, 0.35);
+}
+
+.hero h1 {
+  margin: 0;
+  font-size: 24px;
+  letter-spacing: 0.02em;
+}
+
+.hero .sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.pill {
+  font-size: 12px;
+  color: var(--accent-2);
+  background: rgba(233, 177, 92, 0.1);
+  border: 1px solid rgba(233, 177, 92, 0.35);
+  border-radius: 999px;
+  padding: 6px 14px;
+  white-space: nowrap;
+}
+
+/* ---------- 布局 ---------- */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 22px;
+  align-items: flex-start;
+}
+
+/* ---------- 棋盘卡片 ---------- */
+.board-card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 20px;
+  padding: 18px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+}
+
+#board {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  border-radius: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.status .dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 10px rgba(99, 208, 142, 0.7);
+}
+
+.status.thinking .dot {
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(233, 177, 92, 0.8);
+  animation: pulse 0.9s ease-in-out infinite;
+}
+
+.status.win .dot { background: var(--green); }
+.status.lose .dot { background: var(--red); box-shadow: 0 0 10px rgba(232, 105, 95, 0.8); }
+.status.draw .dot { background: var(--muted); box-shadow: none; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
+
+.stat-chips {
+  display: flex;
+  gap: 8px;
+}
+
+.chip {
+  font-size: 12px;
+  color: var(--muted);
+  background: #1d2530;
+  border: 1px solid #2a3444;
+  border-radius: 999px;
+  padding: 5px 12px;
+}
+
+.chip b {
+  color: var(--text);
+  font-weight: 600;
+  margin-left: 2px;
+}
+
+/* ---------- 右侧面板 ---------- */
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  padding: 18px 18px 16px;
+}
+
+.card h2 {
+  margin: 3px 0 12px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.card h3 {
+  margin: 4px 0 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.field label {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+select {
+  width: 100%;
+  background: #10151d;
+  border: 1px solid #2a3444;
+  color: var(--text);
+  border-radius: 10px;
+  padding: 9px 10px;
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+}
+
+select:focus { border-color: var(--accent); }
+
+.btn-row {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.btn {
+  flex: 1;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #2c3646;
+  background: #1c2330;
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+  transition: border-color 0.15s, filter 0.15s, transform 0.05s;
+}
+
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: default; }
+
+.btn.primary {
+  background: linear-gradient(135deg, #e9b15c, #d18b34);
+  color: #1b1305;
+  border: none;
+  font-weight: 700;
+}
+
+.btn.primary:hover { filter: brightness(1.08); }
+
+.hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #7d8aa0;
+}
+
+/* ---------- 学习模式 ---------- */
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 2px 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.learn-status {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #2a3444;
+  color: var(--accent-2);
+}
+
+/* ---------- AI 指标 ---------- */
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  background: #10151d;
+  border: 1px solid #222b38;
+  border-radius: 10px;
+}
+
+.metric span {
+  font-size: 11px;
+  color: #7d8aa0;
+}
+
+.metric b {
+  font-size: 15px;
+  color: var(--accent-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 候选点 ---------- */
+.cands {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cand {
+  display: grid;
+  grid-template-columns: 58px 1fr 54px;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.cand-label {
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.cand-track {
+  height: 6px;
+  background: #0e131a;
+  border: 1px solid #1f2937;
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.cand-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #b9772a, #f0c069);
+}
+
+.cand-score {
+  text-align: right;
+  color: #8d9ab0;
+  font-variant-numeric: tabular-nums;
+}
+
+.cand-empty {
+  font-size: 12px;
+  color: #6c7890;
+}
+
+/* ---------- 落子记录 ---------- */
+.history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: #2c3646 transparent;
+}
+
+.history::-webkit-scrollbar { width: 6px; }
+.history::-webkit-scrollbar-thumb { background: #2c3646; border-radius: 99px; }
+
+.hist-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: #121821;
+  font-size: 13px;
+}
+
+.hist-idx {
+  width: 24px;
+  color: #6c7890;
+  font-variant-numeric: tabular-nums;
+}
+
+.hist-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.hist-dot.black {
+  background: radial-gradient(circle at 35% 30%, #666, #111);
+  border: 1px solid #333;
+}
+
+.hist-dot.white {
+  background: radial-gradient(circle at 35% 30%, #fff, #cfc8b8);
+  border: 1px solid #999;
+}
+
+.hist-who { color: var(--muted); }
+
+.hist-coord {
+  margin-left: auto;
+  color: var(--accent-2);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.foot {
+  margin-top: 22px;
+  text-align: center;
+  font-size: 12px;
+  color: #5e6a7d;
+}
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 940px) {
+  .layout { grid-template-columns: 1fr; }
+  .app { padding: 18px 14px 30px; }
+  .hero { flex-direction: column; align-items: flex-start; gap: 10px; }
+  .board-card { max-width: 680px; width: 100%; margin: 0 auto; }
+  .panel { max-width: 680px; width: 100%; margin: 0 auto; }
+}
+
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="hero">
+    <div class="brand">
+      <div class="logo">五</div>
+      <div>
+        <h1>几乎不可战胜的对手</h1>
+        <p class="sub">人工智能导论 · 大作业 · 极大极小搜索 + Alpha-Beta 剪枝</p>
+      </div>
+    </div>
+    <div class="pills">
+      <span class="pill">纯前端 · 单文件可运行</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="board-card">
+      <canvas id="board" width="600" height="600" aria-label="五子棋棋盘"></canvas>
+      <div class="status-bar">
+        <div class="status"><span class="dot" id="statusDot"></span><span id="status">你的回合</span></div>
+        <div class="stat-chips">
+          <span class="chip">手数 <b id="moves">0</b></span>
+          <span class="chip">你执 <b id="side">黑 · 先手</b></span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <div class="card">
+        <h2>对局设置</h2>
+        <div class="field">
+          <label for="difficulty">AI 难度</label>
+          <select id="difficulty">
+            <option value="easy">简单 · 深度 2（分支 5）</option>
+            <option value="normal" selected>普通 · 深度 4（分支 8）</option>
+            <option value="hard">困难 · 深度 6（分支 10）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="color">你的棋子</label>
+          <select id="color">
+            <option value="black" selected>黑棋 · 先手</option>
+            <option value="white">白棋 · 后手</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button id="newGame" class="btn primary">新对局</button>
+          <button id="undo" class="btn">悔棋</button>
+        </div>
+        <p class="hint">切换执子方会立即开始新对局；悔棋一次撤销你和 AI 的最近一手，可以重新落子。</p>
+      </div>
+
+      <div class="card" id="learnCard">
+        <h2>学习模式 · 只学你的胜局</h2>
+        <label class="switch-row" for="learnToggle">
+          <input type="checkbox" id="learnToggle">
+          <span>开启学习模式</span>
+        </label>
+        <div class="metrics">
+          <div class="metric"><span>已学胜局</span><b id="learnWins">0</b></div>
+          <div class="metric"><span>记忆条目</span><b id="learnEntries">0</b></div>
+          <div class="metric"><span>本步命中</span><b id="learnHits">—</b></div>
+        </div>
+        <div class="btn-row">
+          <button id="saveLearn" class="btn primary" disabled>保存这次的学习</button>
+          <button id="loadLearn" class="btn" disabled>载入已保存的学习</button>
+        </div>
+        <div class="btn-row">
+          <button id="clearLearn" class="btn" disabled>清空本次学习</button>
+        </div>
+        <p class="hint">只学习你获胜的对局：记住你在关键局面下的制胜落点，AI 之后在相同局面会预判并封堵。刷新页面即恢复初始状态；点“保存这次的学习”才会写入本机存档，下次打开页面需手动点“载入已保存的学习”。</p>
+        <p class="hint learn-status" id="learnStatus">本次尚未学习胜局</p>
+      </div>
+
+      <div class="card">
+        <h2>AI 搜索过程</h2>
+        <div class="metrics">
+          <div class="metric"><span>搜索深度</span><b id="depth">—</b></div>
+          <div class="metric"><span>搜索节点</span><b id="nodes">—</b></div>
+          <div class="metric"><span>思考耗时</span><b id="time">—</b></div>
+        </div>
+        <h3>候选点启发式评分 Top 5</h3>
+        <div id="candList" class="cands"></div>
+        <p class="hint">评分 = 进攻分 + 0.9 × 防守分，来自棋型匹配。AI 在该排序上再做博弈搜索（Negamax + Alpha-Beta 剪枝）选出最终落子。</p>
+      </div>
+
+      <div class="card">
+        <h2>落子记录</h2>
+        <ol id="history" class="history"></ol>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    <span>启发式候选点 · 棋型评分 · 迭代加深 Negamax · Alpha-Beta 剪枝 · 学习模式（只学胜局） · 纯 JavaScript 实现</span>
+  </footer>
+</div>
+<script>
+/*
+ * 五子棋 AI 引擎（纯 JavaScript，无依赖）
+ * 可用环境：浏览器（window.GomokuEngine）、Node.js（module.exports）
+ * 算法：启发式候选点生成 + 棋型评分 + 极大极小搜索 + Alpha-Beta 剪枝
+ *       + 迭代加深 + 搜索时限控制
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.GomokuEngine = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  var SIZE = 15;
+  var EMPTY = 0;
+  var BLACK = 1;
+  var WHITE = 2;
+  var WIN_SCORE = 1000000000;
+
+  var DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
+
+  var TIMEOUT = { timeout: true };
+
+  /* ---------- 棋盘基础 ---------- */
+
+  function createBoard() {
+    var b = [];
+    for (var r = 0; r < SIZE; r++) {
+      var row = [];
+      for (var c = 0; c < SIZE; c++) row.push(EMPTY);
+      b.push(row);
+    }
+    return b;
+  }
+
+  function inBounds(r, c) {
+    return r >= 0 && r < SIZE && c >= 0 && c < SIZE;
+  }
+
+  function isBoardEmpty(board) {
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        if (board[r][c] !== EMPTY) return false;
+      }
+    }
+    return true;
+  }
+
+  function isBoardFull(board) {
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        if (board[r][c] === EMPTY) return false;
+      }
+    }
+    return true;
+  }
+
+  function isWinAt(board, r, c, player) {
+    if (!inBounds(r, c) || board[r][c] !== player) return false;
+    for (var d = 0; d < 4; d++) {
+      var dr = DIRS[d][0], dc = DIRS[d][1];
+      var count = 1;
+      for (var s = 1; s >= -1; s -= 2) {
+        var rr = r + dr * s, cc = c + dc * s;
+        while (inBounds(rr, cc) && board[rr][cc] === player) {
+          count++;
+          rr += dr * s;
+          cc += dc * s;
+        }
+      }
+      if (count >= 5) return true;
+    }
+    return false;
+  }
+
+  /* 取得以 (r,c) 为中心、沿某个方向的五连坐标（用于界面高亮），没有则返回 null */
+  function findWinLine(board, r, c, player) {
+    if (!inBounds(r, c) || board[r][c] !== player) return null;
+    for (var d = 0; d < 4; d++) {
+      var dr = DIRS[d][0], dc = DIRS[d][1];
+      var cells = [[r, c]];
+      for (var s = 1; s >= -1; s -= 2) {
+        var rr = r + dr * s, cc = c + dc * s;
+        while (inBounds(rr, cc) && board[rr][cc] === player) {
+          cells.push([rr, cc]);
+          rr += dr * s;
+          cc += dc * s;
+        }
+      }
+      if (cells.length >= 5) {
+        cells.sort(function (a, b) {
+          return (a[0] * SIZE + a[1]) - (b[0] * SIZE + b[1]);
+        });
+        return cells;
+      }
+    }
+    return null;
+  }
+
+  /* ---------- 棋型评分 ---------- */
+
+  // 字符串中 1=己方，0=空位，2=对手或棋盘边界
+  var POINT_PATTERNS = [
+    [/11111/, 10000000],                              // 五连
+    [/011110/, 1000000],                              // 活四
+    [/11110|01111|11011|10111|11101/, 100000],        // 冲四 / 跳四
+    [/01110|010110|011010/, 10000],                   // 活三
+    [/11100|00111|11010|01011|10110|01101|10011|11001|10101/, 1000], // 眠三
+    [/00110|01100|01010|010010|001100/, 500],         // 活二
+    [/0110|0100|0010/, 100],                          // 二
+    [/01|10/, 10]                                     // 单子
+  ];
+
+  function bestPointPattern(s) {
+    for (var i = 0; i < POINT_PATTERNS.length; i++) {
+      if (POINT_PATTERNS[i][0].test(s)) return POINT_PATTERNS[i][1];
+    }
+    return 0;
+  }
+
+  /* 假设 player 在 (r,c) 落子后，该点在四个方向上的棋型分之和 */
+  function scorePoint(board, r, c, player) {
+    var total = 0;
+    for (var d = 0; d < 4; d++) {
+      var dr = DIRS[d][0], dc = DIRS[d][1];
+      var s = '';
+      for (var k = -4; k <= 4; k++) {
+        if (k === 0) { s += '1'; continue; }
+        var rr = r + dr * k, cc = c + dc * k;
+        if (!inBounds(rr, cc)) { s += '2'; continue; }
+        var v = board[rr][cc];
+        if (v === EMPTY) s += '0';
+        else if (v === player) s += '1';
+        else s += '2';
+      }
+      total += bestPointPattern(s);
+    }
+    return total;
+  }
+
+  /* 假设落子后是否直接成五 */
+  function makesFive(board, r, c, player) {
+    if (!inBounds(r, c) || board[r][c] !== EMPTY) return false;
+    board[r][c] = player;
+    var win = isWinAt(board, r, c, player);
+    board[r][c] = EMPTY;
+    return win;
+  }
+
+  /* ---------- 候选点生成 ---------- */
+
+  function getCandidates(board, player, limit) {
+    if (isBoardEmpty(board)) {
+      return [{ r: 7, c: 7, attack: 0, defend: 0, score: 0 }];
+    }
+    var opp = 3 - player;
+    var n = SIZE * SIZE;
+    var mark = new Uint8Array(n);
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        if (board[r][c] === EMPTY) continue;
+        for (var dr = -2; dr <= 2; dr++) {
+          var rr = r + dr;
+          if (rr < 0 || rr >= SIZE) continue;
+          for (var dc = -2; dc <= 2; dc++) {
+            var cc = c + dc;
+            if (cc < 0 || cc >= SIZE) continue;
+            if (board[rr][cc] === EMPTY) mark[rr * SIZE + cc] = 1;
+          }
+        }
+      }
+    }
+    var list = [];
+    for (var r2 = 0; r2 < SIZE; r2++) {
+      for (var c2 = 0; c2 < SIZE; c2++) {
+        if (!mark[r2 * SIZE + c2]) continue;
+        var attack = scorePoint(board, r2, c2, player);
+        var defend = scorePoint(board, r2, c2, opp);
+        list.push({
+          r: r2,
+          c: c2,
+          attack: attack,
+          defend: defend,
+          score: attack + defend * 0.9
+        });
+      }
+    }
+    list.sort(function (a, b) { return b.score - a.score; });
+    if (limit && limit > 0) list = list.slice(0, limit);
+    return list;
+  }
+
+  /* ---------- 局面评估 ---------- */
+
+  // 5 格窗口中己方棋子数对应的分值（窗口内没有对手棋子时计分）
+  var WINDOW_WEIGHT = [0, 1, 20, 200, 3000, 1000000];
+
+  function evaluateBoard(board, player) {
+    var opp = 3 - player;
+    var score = 0;
+    for (var d = 0; d < 4; d++) {
+      var dr = DIRS[d][0], dc = DIRS[d][1];
+      for (var r = 0; r < SIZE; r++) {
+        for (var c = 0; c < SIZE; c++) {
+          var er = r + dr * 4, ec = c + dc * 4;
+          if (er < 0 || er >= SIZE || ec < 0 || ec >= SIZE) continue;
+          var p = 0, o = 0;
+          for (var k = 0; k < 5; k++) {
+            var v = board[r + dr * k][c + dc * k];
+            if (v === player) p++;
+            else if (v === opp) o++;
+          }
+          if (o === 0 && p > 0) score += WINDOW_WEIGHT[p];
+          else if (p === 0 && o > 0) score -= WINDOW_WEIGHT[o];
+        }
+      }
+    }
+    return score;
+  }
+
+  /* ---------- 搜索 ---------- */
+
+  function negamax(board, player, depth, alpha, beta, ctx) {
+    ctx.nodes++;
+    if ((ctx.nodes & 63) === 0 && Date.now() > ctx.deadline) throw TIMEOUT;
+
+    if (depth === 0) return evaluateBoard(board, player);
+
+    var moves = getCandidates(board, player, ctx.branching);
+    if (moves.length === 0) return evaluateBoard(board, player);
+
+    var best = -Infinity;
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i];
+      var val;
+      board[m.r][m.c] = player;
+      try {
+        if (isWinAt(board, m.r, m.c, player)) {
+          val = WIN_SCORE - (ctx.rootDepth - depth);
+        } else if (ctx.prune) {
+          val = -negamax(board, 3 - player, depth - 1, -beta, -alpha, ctx);
+        } else {
+          val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx);
+        }
+      } finally {
+        board[m.r][m.c] = EMPTY;
+      }
+
+      if (val > best) best = val;
+      if (ctx.prune) {
+        if (best > alpha) alpha = best;
+        if (alpha >= beta) break;
+      }
+    }
+    return best;
+  }
+
+  function coordName(r, c) {
+    return String.fromCharCode(65 + c) + (SIZE - r);
+  }
+
+  function publicCandidate(m) {
+    return {
+      r: m.r,
+      c: m.c,
+      label: coordName(m.r, m.c),
+      attack: m.attack,
+      defend: m.defend,
+      score: Math.round(m.score)
+    };
+  }
+
+  /*
+   * 学习模式：AI 逐个模拟自己的候选走法，若走后进入一个「学习记忆中」的局面，
+   * 就预测玩家下一手落点；若该落点能形成活三及以上的威胁（评分 ≥ threshold），
+   * 就把它作为一个额外候选加入 AI 的搜索——相当于提前把这个点占了/堵了。
+   */
+  function collectLearnBlocks(board, player, rootCands, branching, learn) {
+    var opp = 3 - player;
+    var threshold = learn.threshold || 10000;
+    var pool = rootCands.slice(0, Math.min(rootCands.length, Math.max(branching, 8)));
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < pool.length; i++) {
+      var c = pool[i];
+      board[c.r][c.c] = player;
+      try {
+        var pred = learn.predict(board, opp);
+        if (pred && inBounds(pred.r, pred.c) && board[pred.r][pred.c] === EMPTY) {
+          var threat = scorePoint(board, pred.r, pred.c, opp);
+          if (threat >= threshold) {
+            var idx = pred.r * SIZE + pred.c;
+            if (!seen[idx]) {
+              seen[idx] = 1;
+              out.push({
+                r: pred.r, c: pred.c,
+                attack: 0, defend: 0,
+                score: Math.round(threat * 1.9),
+                learnBlock: true, threat: threat
+              });
+            }
+          }
+        }
+      } finally {
+        board[c.r][c.c] = EMPTY;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 计算最佳落子
+   * options: { maxDepth, timeLimit, branching, prune, learn }
+   *   learn: { active, predict(board, player), threshold } —— 学习模式钩子，可省略
+   * 返回 { r, c, label, score, depth, nodes, elapsed, candidates, learnHits?, learnBlocks? }
+   */
+  function chooseMove(board, player, options) {
+    var opts = options || {};
+    var maxDepth = opts.maxDepth || 2;
+    var branching = opts.branching || 8;
+    var timeLimit = opts.timeLimit || 1000;
+    var startTime = Date.now();
+
+    if (isBoardEmpty(board)) {
+      return {
+        r: 7, c: 7, label: coordName(7, 7), score: 0,
+        depth: 0, nodes: 0, elapsed: 0, candidates: []
+      };
+    }
+
+    var rootCands = getCandidates(board, player, Math.max(branching + 8, 12));
+
+    // 1) 能直接成五则立即落子
+    for (var i = 0; i < rootCands.length; i++) {
+      if (makesFive(board, rootCands[i].r, rootCands[i].c, player)) {
+        return {
+          r: rootCands[i].r, c: rootCands[i].c, label: coordName(rootCands[i].r, rootCands[i].c),
+          score: WIN_SCORE, depth: 0, nodes: 0, elapsed: Date.now() - startTime,
+          candidates: rootCands.slice(0, 5).map(publicCandidate),
+          winNow: true
+        };
+      }
+    }
+
+    // 2) 对手下一步能成五则必须堵
+    var oppWin = null;
+    for (var j = 0; j < rootCands.length; j++) {
+      if (makesFive(board, rootCands[j].r, rootCands[j].c, 3 - player)) {
+        if (!oppWin || rootCands[j].score > oppWin.score) oppWin = rootCands[j];
+      }
+    }
+    if (oppWin) {
+      return {
+        r: oppWin.r, c: oppWin.c, label: coordName(oppWin.r, oppWin.c),
+        score: WIN_SCORE, depth: 0, nodes: 0, elapsed: Date.now() - startTime,
+        candidates: rootCands.slice(0, 5).map(publicCandidate),
+        blocked: true
+      };
+    }
+
+    var ctx = {
+      nodes: 0,
+      branching: branching,
+      deadline: startTime + timeLimit,
+      rootDepth: 1,
+      prune: opts.prune !== false
+    };
+
+    // 学习模式：用记忆里的「玩家制胜落点」补充候选点（排在最前，便于剪枝与优先考虑）
+    var learnBlocks = [];
+    if (opts.learn && opts.learn.active && typeof opts.learn.predict === 'function') {
+      learnBlocks = collectLearnBlocks(board, player, rootCands, branching, opts.learn);
+    }
+
+    var searchCands = [];
+    var seenCand = {};
+    function pushCand(cd) {
+      var key = cd.r * SIZE + cd.c;
+      if (seenCand[key]) return;
+      seenCand[key] = 1;
+      searchCands.push(cd);
+    }
+    for (var lb = 0; lb < learnBlocks.length; lb++) pushCand(learnBlocks[lb]);
+    var baseCands = rootCands.slice(0, branching);
+    for (var bci = 0; bci < baseCands.length; bci++) pushCand(baseCands[bci]);
+
+    var bestResult = null;
+    var bestDepth = 0;
+    var abortedAtDepth = 0;
+
+    for (var depth = 1; depth <= maxDepth; depth++) {
+      ctx.rootDepth = depth;
+      var alpha = -Infinity;
+      var localBest = null;
+      try {
+        for (var k = 0; k < searchCands.length; k++) {
+          var cand = searchCands[k];
+          var val;
+          board[cand.r][cand.c] = player;
+          try {
+            if (isWinAt(board, cand.r, cand.c, player)) {
+              val = WIN_SCORE;
+            } else if (ctx.prune) {
+              val = -negamax(board, 3 - player, depth - 1, -Infinity, -alpha, ctx);
+            } else {
+              val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx);
+            }
+          } finally {
+            board[cand.r][cand.c] = EMPTY;
+          }
+
+          if (!localBest || val > localBest.score) {
+            localBest = { r: cand.r, c: cand.c, score: val };
+          }
+          if (ctx.prune && val > alpha) alpha = val;
+        }
+      } catch (e) {
+        if (e !== TIMEOUT) throw e;
+        abortedAtDepth = depth;
+        break;
+      }
+      bestResult = localBest;
+      bestDepth = depth;
+      if (bestResult.score >= WIN_SCORE - 100) break; // 已找到必胜走法
+    }
+
+    if (!bestResult) {
+      bestResult = { r: searchCands[0].r, c: searchCands[0].c, score: searchCands[0].score };
+      bestDepth = 1;
+    }
+
+    return {
+      r: bestResult.r,
+      c: bestResult.c,
+      label: coordName(bestResult.r, bestResult.c),
+      score: bestResult.score,
+      depth: bestDepth,
+      nodes: ctx.nodes,
+      elapsed: Date.now() - startTime,
+      aborted: abortedAtDepth > 0,
+      candidates: rootCands.slice(0, 5).map(publicCandidate),
+      learnHits: learnBlocks.length,
+      learnBlocks: learnBlocks.map(function (c) {
+        return { r: c.r, c: c.c, label: coordName(c.r, c.c), threat: c.threat };
+      })
+    };
+  }
+
+  return {
+    SIZE: SIZE,
+    EMPTY: EMPTY,
+    BLACK: BLACK,
+    WHITE: WHITE,
+    WIN_SCORE: WIN_SCORE,
+    createBoard: createBoard,
+    inBounds: inBounds,
+    isBoardEmpty: isBoardEmpty,
+    isBoardFull: isBoardFull,
+    isWinAt: isWinAt,
+    findWinLine: findWinLine,
+    makesFive: makesFive,
+    scorePoint: scorePoint,
+    getCandidates: getCandidates,
+    evaluateBoard: evaluateBoard,
+    chooseMove: chooseMove,
+    coordName: coordName
+  };
+});
+
+</script>
+<script>
+/*
+ * 五子棋 AI 学习模块（纯 JavaScript，无依赖）
+ *
+ * 设计要点：
+ * 1) 只学习「玩家获胜」的对局（由调用方在对局结束时判定并调用 recordWin）；
+ * 2) 记忆的单位是「局面（棋盘 + 轮到玩家）→ 玩家落点」，棋盘按八种对称做规范化，
+ *    因此旋转/镜像后的相同局面也能命中；
+ * 3) 学习数据默认只保存在内存里，刷新页面即恢复初始状态；
+ *    调用方可以把它序列化后自行保存（例如浏览器 localStorage），并由玩家主动载入；
+ * 4) AI 如何用：见 engine.js 的 collectLearnBlocks —— AI 会模拟自己的候选走法，
+ *    若发现走完后进入一个记忆里的局面，就预测玩家下一手落点；若该落点能形成
+ *    活三及以上的威胁，就把这个点加进 AI 的候选里进行封堵。
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory(require('./engine.js'));
+  } else {
+    root.GomokuLearning = factory(root.GomokuEngine);
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (E) {
+  'use strict';
+
+  var SIZE = E.SIZE;
+  var EMPTY = E.EMPTY;
+  var MAX_ENTRIES = 4000;   // 记忆条目上限，超出时淘汰最早的条目
+
+  /* ---------- 对称变换（8 种） ---------- */
+
+  // 把原坐标 (r,c) 经变换 t 映射到新坐标：先左右镜像（t&4），再顺时针旋转 (t&3) 次
+  function tf(r, c, t) {
+    var n = SIZE - 1;
+    var rr = r, cc = c;
+    if (t & 4) cc = n - cc;
+    var k = t & 3;
+    for (var i = 0; i < k; i++) {
+      var tmp = rr;
+      rr = cc;
+      cc = n - tmp;
+    }
+    return [rr, cc];
+  }
+
+  // tf 的逆变换：把变换后的坐标还原成原坐标
+  function invf(r, c, t) {
+    var n = SIZE - 1;
+    var rr = r, cc = c;
+    var k = t & 3;
+    for (var i = 0; i < k; i++) {
+      var tmp = rr;
+      rr = n - cc;
+      cc = tmp;
+    }
+    if (t & 4) cc = n - cc;
+    return [rr, cc];
+  }
+
+  /* 把棋盘 + 当前落子方转换成规范键（取 8 种对称里字符串最小的一个），返回 { key, t } */
+  function canonical(board, player) {
+    var best = null;
+    var bestT = 0;
+    var n = SIZE * SIZE;
+    for (var t = 0; t < 8; t++) {
+      var arr = new Array(n);
+      for (var r = 0; r < SIZE; r++) {
+        for (var c = 0; c < SIZE; c++) {
+          var p = tf(r, c, t);
+          arr[p[0] * SIZE + p[1]] = board[r][c];
+        }
+      }
+      var s = arr.join('');
+      if (best === null || s < best) { best = s; bestT = t; }
+    }
+    return { key: player + ':' + best, t: bestT };
+  }
+
+  /* ---------- 学习数据 ---------- */
+
+  function createSession() {
+    return {
+      wins: 0,       // 学习过的胜局数
+      order: [],     // 记忆条目的插入顺序（用于淘汰）
+      mem: {}        // key -> { w: 总权重, m: { "落点下标": 权重 } }
+    };
+  }
+
+  function moveWeight(threat) {
+    if (threat >= 10000000) return 4;   // 成五
+    if (threat >= 100000) return 3;     // 冲四及以上
+    if (threat >= 10000) return 2;      // 活三及以上
+    return 1;
+  }
+
+  /**
+   * 从一局玩家获胜的棋中学习
+   * @param session  学习数据
+   * @param moves    完整着法记录 [{r,c,p}, ...]
+   * @param humanColor 玩家执子颜色（1 黑 / 2 白）
+   * 返回 { added, entries, wins }
+   */
+  function recordWin(session, moves, humanColor) {
+    if (!session || !moves || !moves.length) return { added: 0, entries: 0, wins: session ? session.wins : 0 };
+    var board = E.createBoard();
+    var added = 0;
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i];
+      if (m.p === humanColor) {
+        // 用落子前的棋盘打分：w=1 普通；w=2 活三及以上；w=3 冲四及以上；w=4 成五
+        var threat = E.scorePoint(board, m.r, m.c, humanColor);
+        var w = moveWeight(threat);
+        var ck = canonical(board, humanColor);
+        var tm = tf(m.r, m.c, ck.t);
+        var mi = tm[0] * SIZE + tm[1];
+        var entry = session.mem[ck.key];
+        if (!entry) {
+          entry = session.mem[ck.key] = { w: 0, m: {} };
+          session.order.push(ck.key);
+        }
+        entry.w += w;
+        entry.m[mi] = (entry.m[mi] || 0) + w;
+        added++;
+      }
+      board[m.r][m.c] = m.p;
+    }
+    session.wins++;
+    while (session.order.length > MAX_ENTRIES) {
+      var oldKey = session.order.shift();
+      delete session.mem[oldKey];
+    }
+    return { added: added, entries: session.order.length, wins: session.wins };
+  }
+
+  /**
+   * 在给定局面上预测「player（玩家）」最可能走的落点
+   * @returns { r, c, weight, total } 或 null
+   */
+  function predict(session, board, player) {
+    if (!session || !session.mem) return null;
+    var ck = canonical(board, player);
+    var entry = session.mem[ck.key];
+    if (!entry || !entry.m) return null;
+    var bestIdx = -1, bestW = 0;
+    for (var k in entry.m) {
+      if (!Object.prototype.hasOwnProperty.call(entry.m, k)) continue;
+      if (entry.m[k] > bestW) { bestW = entry.m[k]; bestIdx = parseInt(k, 10); }
+    }
+    if (bestIdx < 0) return null;
+    var rr = Math.floor(bestIdx / SIZE), cc = bestIdx % SIZE;
+    var act = invf(rr, cc, ck.t);
+    if (board[act[0]][act[1]] !== EMPTY) return null;
+    return { r: act[0], c: act[1], weight: bestW, total: entry.w };
+  }
+
+  function stats(session) {
+    if (!session) return { wins: 0, entries: 0 };
+    return { wins: session.wins, entries: session.order.length };
+  }
+
+  function serialize(session) {
+    return JSON.stringify({ v: 1, wins: session.wins, order: session.order, mem: session.mem });
+  }
+
+  function deserialize(json) {
+    try {
+      var obj = typeof json === 'string' ? JSON.parse(json) : json;
+      if (!obj || typeof obj !== 'object' || !obj.mem || !obj.order) return createSession();
+      var s = createSession();
+      s.wins = obj.wins | 0;
+      s.order = obj.order.slice(0, MAX_ENTRIES);
+      for (var i = 0; i < s.order.length; i++) {
+        var k = s.order[i];
+        if (obj.mem[k]) s.mem[k] = obj.mem[k];
+      }
+      return s;
+    } catch (e) {
+      return createSession();
+    }
+  }
+
+  return {
+    MAX_ENTRIES: MAX_ENTRIES,
+    createSession: createSession,
+    recordWin: recordWin,
+    predict: predict,
+    stats: stats,
+    serialize: serialize,
+    deserialize: deserialize,
+    canonical: canonical,
+    tf: tf,
+    invf: invf
+  };
+});
+
+</script>
+<script>
+/* 五子棋 AI 界面逻辑：Canvas 棋盘绘制、人机对弈流程、AI 思考面板 */
+(function () {
+  'use strict';
+
+  var E = window.GomokuEngine;
+  var L = window.GomokuLearning;
+  var SIZE = E.SIZE, EMPTY = E.EMPTY, BLACK = E.BLACK, WHITE = E.WHITE;
+  var LEARN_STORE_KEY = 'gomoku.learn.v1';
+
+  var LOGICAL = 600;               // 逻辑像素边长
+  var PAD = 36;                    // 棋盘边距
+  var CELL = (LOGICAL - PAD * 2) / (SIZE - 1);
+  var STONE_R = CELL * 0.43;
+
+  // 难度预设（与 engine 的 chooseMove 选项对应）
+  var DIFFICULTY = {
+    easy:   { maxDepth: 2, branching: 5,  timeLimit: 400  },
+    normal: { maxDepth: 4, branching: 8,  timeLimit: 900  },
+    hard:   { maxDepth: 6, branching: 10, timeLimit: 1600 }
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  var canvas = $('board');
+  var ctx = canvas.getContext('2d');
+
+  // 高清屏适配
+  var dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  canvas.width = LOGICAL * dpr;
+  canvas.height = LOGICAL * dpr;
+  canvas.style.aspectRatio = '1 / 1';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  var difficultySel = $('difficulty');
+  var colorSel = $('color');
+  var newGameBtn = $('newGame');
+  var undoBtn = $('undo');
+  var statusEl = $('status');
+  var statusDot = $('statusDot');
+  var movesEl = $('moves');
+  var sideEl = $('side');
+  var depthEl = $('depth');
+  var nodesEl = $('nodes');
+  var timeEl = $('time');
+  var candListEl = $('candList');
+  var historyEl = $('history');
+
+  // 学习模式界面元素
+  var learnToggle = $('learnToggle');
+  var learnWinsEl = $('learnWins');
+  var learnEntriesEl = $('learnEntries');
+  var learnHitsEl = $('learnHits');
+  var learnStatusEl = $('learnStatus');
+  var saveLearnBtn = $('saveLearn');
+  var loadLearnBtn = $('loadLearn');
+  var clearLearnBtn = $('clearLearn');
+
+  /* ---------- 状态 ---------- */
+
+  var board, history, currentPlayer, humanColor, aiColor;
+  var gameOver, winner, winCells;
+  var aiThinking, aiTimer;
+  var epoch = 0;
+  var lastAiResult = null;
+  var hover = null;
+  var anim = null;
+
+  // 学习数据：只存在内存里，刷新页面即恢复初始状态；玩家点“保存”才写入 localStorage
+  var learnSession = L ? L.createSession() : null;
+  var learnNote = '';
+
+  /* ---------- 绘图工具 ---------- */
+
+  function px(i) { return PAD + i * CELL; }
+
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function drawStone(r, c, p, radius, alpha) {
+    var x = px(c), y = px(r);
+    var R = radius == null ? STONE_R : radius;
+    ctx.save();
+    if (alpha != null) ctx.globalAlpha = alpha;
+
+    ctx.shadowColor = 'rgba(45,25,8,0.45)';
+    ctx.shadowBlur = 7;
+    ctx.shadowOffsetY = 2.5;
+
+    var grd = ctx.createRadialGradient(x - R * 0.35, y - R * 0.4, R * 0.1, x, y, R * 1.15);
+    if (p === BLACK) {
+      grd.addColorStop(0, '#7d7d7d');
+      grd.addColorStop(0.35, '#2b2b2b');
+      grd.addColorStop(1, '#050505');
+    } else {
+      grd.addColorStop(0, '#ffffff');
+      grd.addColorStop(0.55, '#f5f2ea');
+      grd.addColorStop(1, '#c9c1b1');
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.fillStyle = grd;
+    ctx.fill();
+    ctx.restore();
+
+    // 高光
+    ctx.save();
+    if (alpha != null) ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.ellipse(x - R * 0.32, y - R * 0.36, R * 0.26, R * 0.16, -0.6, 0, Math.PI * 2);
+    ctx.fillStyle = p === BLACK ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.55)';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBoard() {
+    ctx.clearRect(0, 0, LOGICAL, LOGICAL);
+
+    // 木纹底板
+    var g = ctx.createLinearGradient(0, 0, LOGICAL, LOGICAL);
+    g.addColorStop(0, '#f3d6a4');
+    g.addColorStop(0.5, '#e7bd80');
+    g.addColorStop(1, '#d6a660');
+    roundRect(ctx, 0, 0, LOGICAL, LOGICAL, 18);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // 木纹细线 + 高光
+    ctx.save();
+    roundRect(ctx, 0, 0, LOGICAL, LOGICAL, 18);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(120,80,40,0.05)';
+    ctx.lineWidth = 1;
+    for (var i = 0; i < 60; i++) {
+      var y0 = (i * 13) % LOGICAL;
+      ctx.beginPath();
+      ctx.moveTo(0, y0);
+      ctx.lineTo(LOGICAL, y0 + 9);
+      ctx.stroke();
+    }
+    var sh = ctx.createRadialGradient(LOGICAL * 0.3, LOGICAL * 0.2, 10, LOGICAL * 0.3, LOGICAL * 0.2, LOGICAL * 0.8);
+    sh.addColorStop(0, 'rgba(255,255,255,0.20)');
+    sh.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = sh;
+    ctx.fillRect(0, 0, LOGICAL, LOGICAL);
+    ctx.restore();
+
+    // 网格线
+    ctx.strokeStyle = 'rgba(92,58,26,0.72)';
+    for (var k = 0; k < SIZE; k++) {
+      var p = px(k);
+      ctx.lineWidth = (k === 0 || k === SIZE - 1) ? 2 : 1;
+      ctx.beginPath();
+      ctx.moveTo(px(0), p);
+      ctx.lineTo(px(SIZE - 1), p);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p, px(0));
+      ctx.lineTo(p, px(SIZE - 1));
+      ctx.stroke();
+    }
+
+    // 星位
+    var stars = [[3, 3], [3, 11], [11, 3], [11, 11], [7, 7]];
+    ctx.fillStyle = 'rgba(70,42,18,0.9)';
+    for (var s = 0; s < stars.length; s++) {
+      ctx.beginPath();
+      ctx.arc(px(stars[s][1]), px(stars[s][0]), 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 坐标标识（字母列 / 数字行）
+    ctx.save();
+    ctx.fillStyle = 'rgba(92,58,26,0.78)';
+    ctx.font = '600 12px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (var a = 0; a < SIZE; a++) {
+      ctx.fillText(String.fromCharCode(65 + a), px(a), LOGICAL - PAD * 0.45);
+      ctx.fillText(String((SIZE - a) % 100), PAD * 0.45, px(a));
+    }
+    ctx.restore();
+
+    // 悬停预览
+    if (hover && !gameOver && !aiThinking && currentPlayer === humanColor && board[hover.r][hover.c] === EMPTY) {
+      drawStone(hover.r, hover.c, humanColor, STONE_R, 0.42);
+    }
+
+    // 棋子（含落子动画）
+    var now = performance.now();
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        var v = board[r][c];
+        if (v === EMPTY) continue;
+        var rad = STONE_R;
+        if (anim && anim.r === r && anim.c === c) {
+          var t = Math.min(1, (now - anim.start) / 150);
+          var eased = 1 - Math.pow(1 - t, 3);
+          rad = STONE_R * (0.55 + 0.45 * eased);
+        }
+        drawStone(r, c, v, rad, 1);
+      }
+    }
+
+    // 最后一手标记
+    if (history.length && !winCells) {
+      var last = history[history.length - 1];
+      ctx.beginPath();
+      ctx.arc(px(last.c), px(last.r), 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = last.p === BLACK ? '#ff8a4c' : '#c0392b';
+      ctx.fill();
+    }
+
+    // 胜利五连高亮
+    if (winCells) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,196,64,0.95)';
+      ctx.lineWidth = 3;
+      for (var w = 0; w < winCells.length; w++) {
+        ctx.beginPath();
+        ctx.arc(px(winCells[w][1]), px(winCells[w][0]), STONE_R + 3.2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  /* ---------- 动画 ---------- */
+
+  var animFrame = null;
+  function startAnim() {
+    if (animFrame) return;
+    var tick = function () {
+      animFrame = null;
+      if (!anim) { drawBoard(); return; }
+      if (performance.now() - anim.start > 180) { anim = null; drawBoard(); return; }
+      drawBoard();
+      animFrame = requestAnimationFrame(tick);
+    };
+    animFrame = requestAnimationFrame(tick);
+  }
+
+  /* ---------- DOM 更新 ---------- */
+
+  function formatScore(n) {
+    if (n >= 100000000) return (n / 100000000).toFixed(2) + ' 亿';
+    if (n >= 10000) return (n / 10000).toFixed(1) + ' 万';
+    return String(n);
+  }
+
+  function formatNumber(n) {
+    return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function updateStatus() {
+    var cls = 'status';
+    var text;
+    if (gameOver) {
+      if (winner === humanColor) { cls += ' win'; text = '你赢了！五连达成'; }
+      else if (winner === aiColor) { cls += ' lose'; text = 'AI 获胜，再来一局？'; }
+      else { cls += ' draw'; text = '棋盘已满，平局'; }
+    } else if (aiThinking) {
+      cls += ' thinking';
+      text = 'AI 思考中…';
+    } else {
+      text = currentPlayer === humanColor
+        ? '你的回合 · 执' + (humanColor === BLACK ? '黑' : '白')
+        : 'AI 即将落子…';
+    }
+    statusEl.textContent = text;
+    var parentDot = statusDot.parentElement;
+    if (parentDot) parentDot.className = cls;
+  }
+
+  function updateMetrics() {
+    movesEl.textContent = String(history.length);
+    sideEl.textContent = humanColor === BLACK ? '黑 · 先手' : '白 · 后手';
+    depthEl.textContent = lastAiResult ? (lastAiResult.winNow ? '成五' : (lastAiResult.blocked ? '封堵' : String(lastAiResult.depth))) : '—';
+    nodesEl.textContent = lastAiResult ? (lastAiResult.winNow || lastAiResult.blocked ? '—' : formatNumber(lastAiResult.nodes)) : '—';
+    timeEl.textContent = lastAiResult ? (lastAiResult.winNow || lastAiResult.blocked ? '—' : (lastAiResult.wallMs != null ? lastAiResult.wallMs : lastAiResult.elapsed) + ' ms') : '—';
+  }
+
+  function updateCandidates() {
+    candListEl.innerHTML = '';
+    if (!lastAiResult || !lastAiResult.candidates || !lastAiResult.candidates.length) {
+      var empty = document.createElement('div');
+      empty.className = 'cand-empty';
+      empty.textContent = 'AI 落子后显示候选点启发式评分';
+      candListEl.appendChild(empty);
+      return;
+    }
+    var max = 1;
+    for (var i = 0; i < lastAiResult.candidates.length; i++) {
+      if (lastAiResult.candidates[i].score > max) max = lastAiResult.candidates[i].score;
+    }
+    lastAiResult.candidates.forEach(function (cd, idx) {
+      var row = document.createElement('div');
+      row.className = 'cand';
+
+      var lab = document.createElement('span');
+      lab.className = 'cand-label';
+      lab.textContent = (idx === 0 ? '★ ' : '') + cd.label;
+
+      var track = document.createElement('div');
+      track.className = 'cand-track';
+      var fill = document.createElement('div');
+      fill.className = 'cand-fill';
+      fill.style.width = Math.max(6, Math.round(cd.score / max * 100)) + '%';
+      track.appendChild(fill);
+
+      var val = document.createElement('span');
+      val.className = 'cand-score';
+      val.textContent = formatScore(cd.score);
+
+      row.appendChild(lab);
+      row.appendChild(track);
+      row.appendChild(val);
+      candListEl.appendChild(row);
+    });
+
+    // 学习模式：如果 AI 用记忆预判并封堵了玩家的制胜点，在这里列出来
+    if (lastAiResult.learnBlocks && lastAiResult.learnBlocks.length) {
+      var lb = document.createElement('div');
+      lb.className = 'cand-empty learn-hit';
+      var labels = lastAiResult.learnBlocks.map(function (b) { return b.label; }).join('、');
+      lb.textContent = '学习模式：预判并封堵 ' + labels + '（来自你过去的胜局）';
+      candListEl.appendChild(lb);
+    }
+  }
+
+  function updateHistory() {
+    historyEl.innerHTML = '';
+    for (var i = 0; i < history.length; i++) {
+      var m = history[i];
+      var li = document.createElement('li');
+      li.className = 'hist-item';
+
+      var idx = document.createElement('span');
+      idx.className = 'hist-idx';
+      idx.textContent = String(i + 1).padStart(2, '0');
+
+      var dot = document.createElement('span');
+      dot.className = 'hist-dot ' + (m.p === BLACK ? 'black' : 'white');
+
+      var who = document.createElement('span');
+      who.className = 'hist-who';
+      who.textContent = (m.p === BLACK ? '黑' : '白') + (m.p === humanColor ? '（你）' : '（AI）');
+
+      var coord = document.createElement('span');
+      coord.className = 'hist-coord';
+      coord.textContent = E.coordName(m.r, m.c);
+
+      li.appendChild(idx);
+      li.appendChild(dot);
+      li.appendChild(who);
+      li.appendChild(coord);
+      historyEl.appendChild(li);
+    }
+    historyEl.scrollTop = historyEl.scrollHeight;
+  }
+
+  function updateButtons() {
+    var hasHumanMove = false;
+    for (var i = history.length - 1; i >= 0; i--) {
+      if (history[i].p === humanColor) { hasHumanMove = true; break; }
+    }
+    undoBtn.disabled = aiThinking || !hasHumanMove;
+  }
+
+  /* ---------- 学习模式 ---------- */
+
+  function hasSavedLearning() {
+    try {
+      return !!localStorage.getItem(LEARN_STORE_KEY);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function saveLearning() {
+    if (!L || !learnSession) return;
+    try {
+      localStorage.setItem(LEARN_STORE_KEY, L.serialize(learnSession));
+      learnNote = '已保存到本机存档';
+    } catch (e) {
+      learnNote = '保存失败：浏览器本地存储不可用';
+    }
+    updateLearnUI();
+  }
+
+  function loadLearning() {
+    if (!L) return;
+    try {
+      var raw = localStorage.getItem(LEARN_STORE_KEY);
+      if (!raw) { learnNote = '本机没有存档'; updateLearnUI(); return; }
+      learnSession = L.deserialize(raw);
+      learnNote = '已载入本机存档';
+    } catch (e) {
+      learnNote = '载入失败：存档不可读';
+    }
+    updateLearnUI();
+  }
+
+  function clearLearning() {
+    if (!L) return;
+    learnSession = L.createSession();
+    learnNote = '已清空本次学习，恢复初始状态';
+    updateLearnUI();
+    drawOnly();
+  }
+
+  function updateLearnUI() {
+    if (!learnWinsEl) return;
+    var st = (L && learnSession) ? L.stats(learnSession) : { wins: 0, entries: 0 };
+    learnWinsEl.textContent = String(st.wins);
+    learnEntriesEl.textContent = String(st.entries);
+    var hits = lastAiResult && lastAiResult.learnHits ? lastAiResult.learnHits : 0;
+    learnHitsEl.textContent = hits ? '封堵 ' + hits : '—';
+
+    saveLearnBtn.disabled = !learnSession || st.entries < 1;
+    clearLearnBtn.disabled = !learnSession || (st.entries < 1 && st.wins < 1);
+    loadLearnBtn.disabled = !hasSavedLearning();
+
+    var parts = [];
+    parts.push(st.wins > 0 ? '本次已学 ' + st.wins + ' 局胜局 / ' + st.entries + ' 条记忆' : '本次尚未学习胜局');
+    if (hasSavedLearning()) parts.push('本机已有存档');
+    if (learnNote) parts.push(learnNote);
+    learnStatusEl.textContent = parts.join(' · ');
+  }
+
+  // 玩家赢下一局时调用：学习模式开启才记录（只学胜局）
+  function recordHumanWin() {
+    if (!L || !learnSession || !learnToggle.checked) return;
+    var res = L.recordWin(learnSession, history, humanColor);
+    if (res) {
+      learnNote = '已学习本局：记住 ' + res.added + ' 个局面（累计胜局 ' + res.wins + '）';
+    }
+    updateLearnUI();
+  }
+
+  function render() {
+    drawBoard();
+    updateStatus();
+    updateMetrics();
+    updateCandidates();
+    updateHistory();
+    updateButtons();
+    updateLearnUI();
+  }
+
+  function drawOnly() { drawBoard(); }
+
+  /* ---------- 对弈流程 ---------- */
+
+  function place(r, c, p) {
+    board[r][c] = p;
+    history.push({ r: r, c: c, p: p });
+    anim = { r: r, c: c, start: performance.now() };
+    hover = null;
+
+    if (E.isWinAt(board, r, c, p)) {
+      gameOver = true;
+      winner = p;
+      winCells = E.findWinLine(board, r, c, p);
+      if (p === humanColor) recordHumanWin();
+    } else if (E.isBoardFull(board)) {
+      gameOver = true;
+      winner = 0;
+      winCells = null;
+    }
+    currentPlayer = 3 - p;
+    render();
+    startAnim();
+  }
+
+  function humanTurnPlay(r, c) {
+    if (gameOver || aiThinking || currentPlayer !== humanColor) return;
+    if (board[r][c] !== EMPTY) return;
+    place(r, c, humanColor);
+    if (!gameOver && currentPlayer === aiColor) scheduleAI();
+  }
+
+  function fallbackMove() {
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        if (board[r][c] === EMPTY) {
+          return { r: r, c: c, label: E.coordName(r, c), score: 0, depth: 0, nodes: 0, elapsed: 0, candidates: [] };
+        }
+      }
+    }
+    return null;
+  }
+
+  function scheduleAI() {
+    if (gameOver || currentPlayer !== aiColor) return;
+    aiThinking = true;
+    var myEpoch = epoch;
+    render();
+
+    aiTimer = setTimeout(function () {
+      aiTimer = null;
+      if (myEpoch !== epoch) return;
+
+      var preset = DIFFICULTY[difficultySel.value] || DIFFICULTY.normal;
+      var t0 = performance.now();
+      var res = null;
+      var learnActive = !!(L && learnSession && learnToggle.checked && L.stats(learnSession).entries > 0);
+      var sessionAtCall = learnSession;
+      try {
+        res = E.chooseMove(board, aiColor, {
+          maxDepth: preset.maxDepth,
+          branching: preset.branching,
+          timeLimit: preset.timeLimit,
+          learn: learnActive ? {
+            active: true,
+            threshold: 10000,
+            predict: function (bd, player) { return L.predict(sessionAtCall, bd, player); }
+          } : null
+        });
+      } catch (err) {
+        res = null;
+      }
+      if (myEpoch !== epoch) return;
+      if (!res || board[res.r][res.c] !== EMPTY) res = fallbackMove();
+
+      aiThinking = false;
+      if (!res) { render(); return; }
+
+      res.wallMs = Math.round(performance.now() - t0);
+      lastAiResult = res;
+      place(res.r, res.c, aiColor);
+      // 仅人机交替，落子后轮到玩家，不需要再次调度 AI
+    }, 110);
+  }
+
+  function newGame() {
+    epoch++;
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+
+    board = E.createBoard();
+    history = [];
+    gameOver = false;
+    winner = 0;
+    winCells = null;
+    aiThinking = false;
+    lastAiResult = null;
+    hover = null;
+    anim = null;
+
+    humanColor = colorSel.value === 'white' ? WHITE : BLACK;
+    aiColor = 3 - humanColor;
+    currentPlayer = BLACK;
+
+    render();
+    if (currentPlayer === aiColor) scheduleAI();
+  }
+
+  function undo() {
+    if (aiThinking) return;
+    var idx = -1;
+    for (var i = history.length - 1; i >= 0; i--) {
+      if (history[i].p === humanColor) { idx = i; break; }
+    }
+    if (idx < 0) return;
+
+    epoch++;
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+
+    var keep = history.slice(0, idx);
+    board = E.createBoard();
+    history = [];
+    for (var k = 0; k < keep.length; k++) {
+      var m = keep[k];
+      board[m.r][m.c] = m.p;
+      history.push({ r: m.r, c: m.c, p: m.p });
+    }
+    gameOver = false;
+    winner = 0;
+    winCells = null;
+    currentPlayer = humanColor;
+    lastAiResult = null;
+    hover = null;
+    anim = null;
+    render();
+  }
+
+  /* ---------- 输入事件 ---------- */
+
+  function eventToCell(e) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    var x = (e.clientX - rect.left) * (LOGICAL / rect.width);
+    var y = (e.clientY - rect.top) * (LOGICAL / rect.height);
+    var c = Math.round((x - PAD) / CELL);
+    var r = Math.round((y - PAD) / CELL);
+    if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) return null;
+    var dx = x - px(c), dy = y - px(r);
+    if (dx * dx + dy * dy > (CELL * 0.52) * (CELL * 0.52)) return null;
+    return { r: r, c: c };
+  }
+
+  canvas.addEventListener('click', function (e) {
+    var cell = eventToCell(e);
+    if (!cell) return;
+    humanTurnPlay(cell.r, cell.c);
+  });
+
+  canvas.addEventListener('mousemove', function (e) {
+    if (gameOver || aiThinking || currentPlayer !== humanColor) {
+      if (hover) { hover = null; drawOnly(); }
+      return;
+    }
+    var cell = eventToCell(e);
+    var next = cell && board[cell.r][cell.c] === EMPTY ? cell : null;
+    if ((hover && !next) || (!hover && next) || (hover && next && (hover.r !== next.r || hover.c !== next.c))) {
+      hover = next;
+      drawOnly();
+    }
+  });
+
+  canvas.addEventListener('mouseleave', function () {
+    if (hover) { hover = null; drawOnly(); }
+  });
+
+  newGameBtn.addEventListener('click', newGame);
+  undoBtn.addEventListener('click', undo);
+
+  colorSel.addEventListener('change', newGame);
+
+  learnToggle.addEventListener('change', function () {
+    learnNote = learnToggle.checked
+      ? '学习模式已开启：只记录你赢下的对局'
+      : '学习模式已关闭：记忆保留在内存中，重新开启后生效';
+    updateLearnUI();
+  });
+  saveLearnBtn.addEventListener('click', saveLearning);
+  loadLearnBtn.addEventListener('click', loadLearning);
+  clearLearnBtn.addEventListener('click', clearLearning);
+
+  /* ---------- 启动 ---------- */
+
+  newGame();
+})();
+
+</script>
+</body>
+</html>
