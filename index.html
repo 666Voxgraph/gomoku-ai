@@ -520,7 +520,7 @@ select:focus { border-color: var(--accent); }
         <div class="btn-row">
           <button id="clearLearn" class="btn" disabled>清空本次学习</button>
         </div>
-        <p class="hint">只学习你获胜的对局：记住你在关键局面下的制胜落点，AI 之后在相同局面会预判并封堵。刷新页面即恢复初始状态；点“保存这次的学习”才会写入本机存档，下次打开页面需手动点“载入已保存的学习”。</p>
+        <p class="hint">只学习你获胜的对局：记住你在关键局面下的制胜落点，并按局部棋型与棋风统计泛化预测，AI 之后会预判并封堵。刷新页面即恢复初始状态；点“保存这次的学习”才会写入本机存档，下次打开页面需手动点“载入已保存的学习”。</p>
         <p class="hint learn-status" id="learnStatus">本次尚未学习胜局</p>
       </div>
 
@@ -533,7 +533,7 @@ select:focus { border-color: var(--accent); }
         </div>
         <h3>候选点启发式评分 Top 5</h3>
         <div id="candList" class="cands"></div>
-        <p class="hint">评分 = 进攻分 + 0.9 × 防守分，来自棋型匹配。AI 在该排序上再做博弈搜索（Negamax + Alpha-Beta 剪枝）选出最终落子。</p>
+        <p class="hint">评分 = 进攻分 + 0.9 × 防守分，来自棋型匹配。AI 在该排序上再做博弈搜索（迭代加深 Negamax + Alpha-Beta 剪枝 + 置换表 + 杀手启发 + VCF 冲四杀），搜索在 Web Worker 后台线程执行，不阻塞界面。</p>
       </div>
 
       <div class="card">
@@ -544,15 +544,15 @@ select:focus { border-color: var(--accent); }
   </main>
 
   <footer class="foot">
-    <span>启发式候选点 · 棋型评分 · 迭代加深 Negamax · Alpha-Beta 剪枝 · 学习模式（只学胜局） · 纯 JavaScript 实现</span>
+    <span>启发式候选点 · 棋型评分 · 迭代加深 Negamax · Alpha-Beta 剪枝 · 置换表 · VCF · Web Worker · 学习模式（胜局记忆 + 棋型泛化） · 纯 JavaScript 实现</span>
   </footer>
 </div>
 <script>
 /*
- * 五子棋 AI 引擎（纯 JavaScript，无依赖）
+ * 五子棋 AI 引擎（纯 JavaScript，无依赖） v2
  * 可用环境：浏览器（window.GomokuEngine）、Node.js（module.exports）
- * 算法：启发式候选点生成 + 棋型评分 + 极大极小搜索 + Alpha-Beta 剪枝
- *       + 迭代加深 + 搜索时限控制
+ * 算法：棋型评分 + 6 格窗口棋型评估 + 启发式候选点生成 + Negamax + Alpha-Beta 剪枝
+ *       + 迭代加深 + 搜索时限控制 + Zobrist 置换表 + 杀手启发排序 + VCF 连续冲四搜索
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -570,7 +570,6 @@ select:focus { border-color: var(--accent); }
   var WIN_SCORE = 1000000000;
 
   var DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
-
   var TIMEOUT = { timeout: true };
 
   /* ---------- 棋盘基础 ---------- */
@@ -625,7 +624,6 @@ select:focus { border-color: var(--accent); }
     return false;
   }
 
-  /* 取得以 (r,c) 为中心、沿某个方向的五连坐标（用于界面高亮），没有则返回 null */
   function findWinLine(board, r, c, player) {
     if (!inBounds(r, c) || board[r][c] !== player) return null;
     for (var d = 0; d < 4; d++) {
@@ -659,7 +657,7 @@ select:focus { border-color: var(--accent); }
     [/01110|010110|011010/, 10000],                   // 活三
     [/11100|00111|11010|01011|10110|01101|10011|11001|10101/, 1000], // 眠三
     [/00110|01100|01010|010010|001100/, 500],         // 活二
-    [/0110|0100|0010/, 100],                          // 二
+    [/0110|0100|0010/, 100],                          // 眠二
     [/01|10/, 10]                                     // 单子
   ];
 
@@ -670,9 +668,10 @@ select:focus { border-color: var(--accent); }
     return 0;
   }
 
-  /* 假设 player 在 (r,c) 落子后，该点在四个方向上的棋型分之和 */
+  /* 假设 player 在 (r,c) 落子后，该点在四个方向上的棋型分之和，并对双威胁额外加分 */
   function scorePoint(board, r, c, player) {
     var total = 0;
+    var fours = 0, threes = 0;
     for (var d = 0; d < 4; d++) {
       var dr = DIRS[d][0], dc = DIRS[d][1];
       var s = '';
@@ -685,12 +684,18 @@ select:focus { border-color: var(--accent); }
         else if (v === player) s += '1';
         else s += '2';
       }
-      total += bestPointPattern(s);
+      var ds = bestPointPattern(s);
+      total += ds;
+      if (ds >= 100000) fours++;
+      else if (ds >= 10000) threes++;
     }
+    // 双四、四三、双活三都属于强制威胁，单点评分中显式体现
+    if (fours >= 2) total += 300000;
+    else if (fours >= 1 && threes >= 1) total += 150000;
+    else if (threes >= 2) total += 30000;
     return total;
   }
 
-  /* 假设落子后是否直接成五 */
   function makesFive(board, r, c, player) {
     if (!inBounds(r, c) || board[r][c] !== EMPTY) return false;
     board[r][c] = player;
@@ -701,20 +706,17 @@ select:focus { border-color: var(--accent); }
 
   /* ---------- 候选点生成 ---------- */
 
-  function getCandidates(board, player, limit) {
-    if (isBoardEmpty(board)) {
-      return [{ r: 7, c: 7, attack: 0, defend: 0, score: 0 }];
-    }
-    var opp = 3 - player;
-    var n = SIZE * SIZE;
-    var mark = new Uint8Array(n);
+  function isEmptyNear(board, radius) {
+    var mark = new Uint8Array(SIZE * SIZE);
+    var hasStone = false;
     for (var r = 0; r < SIZE; r++) {
       for (var c = 0; c < SIZE; c++) {
         if (board[r][c] === EMPTY) continue;
-        for (var dr = -2; dr <= 2; dr++) {
+        hasStone = true;
+        for (var dr = -radius; dr <= radius; dr++) {
           var rr = r + dr;
           if (rr < 0 || rr >= SIZE) continue;
-          for (var dc = -2; dc <= 2; dc++) {
+          for (var dc = -radius; dc <= radius; dc++) {
             var cc = c + dc;
             if (cc < 0 || cc >= SIZE) continue;
             if (board[rr][cc] === EMPTY) mark[rr * SIZE + cc] = 1;
@@ -723,19 +725,31 @@ select:focus { border-color: var(--accent); }
       }
     }
     var list = [];
-    for (var r2 = 0; r2 < SIZE; r2++) {
-      for (var c2 = 0; c2 < SIZE; c2++) {
-        if (!mark[r2 * SIZE + c2]) continue;
-        var attack = scorePoint(board, r2, c2, player);
-        var defend = scorePoint(board, r2, c2, opp);
-        list.push({
-          r: r2,
-          c: c2,
-          attack: attack,
-          defend: defend,
-          score: attack + defend * 0.9
-        });
-      }
+    if (!hasStone) { list.push({ r: 7, c: 7 }); return list; }
+    for (var i = 0; i < mark.length; i++) {
+      if (mark[i]) list.push({ r: Math.floor(i / SIZE), c: i % SIZE });
+    }
+    return list;
+  }
+
+  function getCandidates(board, player, limit) {
+    if (isBoardEmpty(board)) {
+      return [{ r: 7, c: 7, attack: 0, defend: 0, score: 0 }];
+    }
+    var opp = 3 - player;
+    var cells = isEmptyNear(board, 3);
+    var list = [];
+    for (var i = 0; i < cells.length; i++) {
+      var r2 = cells[i].r, c2 = cells[i].c;
+      var attack = scorePoint(board, r2, c2, player);
+      var defend = scorePoint(board, r2, c2, opp);
+      list.push({
+        r: r2,
+        c: c2,
+        attack: attack,
+        defend: defend,
+        score: attack + defend * 0.9
+      });
     }
     list.sort(function (a, b) { return b.score - a.score; });
     if (limit && limit > 0) list = list.slice(0, limit);
@@ -744,64 +758,284 @@ select:focus { border-color: var(--accent); }
 
   /* ---------- 局面评估 ---------- */
 
-  // 5 格窗口中己方棋子数对应的分值（窗口内没有对手棋子时计分）
-  var WINDOW_WEIGHT = [0, 1, 20, 200, 3000, 1000000];
+  // 预计算 6 格窗口的三进制编码 -> 棋型分/等级
+  // 字符含义：1=己方，0=空位，2=对手或棋盘边界
+  var EVAL6_SCORE = new Int32Array(729);
+  var EVAL6_LEVEL = new Int8Array(729);
+  (function () {
+    for (var code = 0; code < 729; code++) {
+      var x = code, s = '';
+      for (var i = 0; i < 6; i++) { s = (x % 3) + s; x = Math.floor(x / 3); }
+      var score = 0, level = 0;
+      if (/11111/.test(s)) { score = 10000000; level = 8; }              // 五连
+      else if (s === '011110') { score = 1000000; level = 7; }           // 活四
+      else if (/11011|10111|11101|11110|01111/.test(s)) { score = 100000; level = 6; } // 冲四/跳四
+      else if (/01110|010110|011010/.test(s)) { score = 10000; level = 5; }          // 活三
+      else if (/11100|00111|11010|01011|10110|01101|10011|11001|10101/.test(s)) { score = 1000; level = 4; } // 眠三
+      else if (/00110|01100|01010|010010|001100|011000|000110|010100|001010/.test(s)) { score = 500; level = 3; } // 活二
+      else if (/011|110|101|1001|0100|0010/.test(s)) { score = 100; level = 2; }     // 眠二
+      else if (/01|10/.test(s)) { score = 10; level = 1; }                           // 单子
+      EVAL6_SCORE[code] = score;
+      EVAL6_LEVEL[code] = level;
+    }
+  })();
 
-  function evaluateBoard(board, player) {
-    var opp = 3 - player;
-    var score = 0;
+  // 预生成所有横、竖、两条对角线上的长度 >= 5 的线
+  var ALL_LINES = (function () {
+    var lines = [];
     for (var d = 0; d < 4; d++) {
       var dr = DIRS[d][0], dc = DIRS[d][1];
       for (var r = 0; r < SIZE; r++) {
         for (var c = 0; c < SIZE; c++) {
-          var er = r + dr * 4, ec = c + dc * 4;
-          if (er < 0 || er >= SIZE || ec < 0 || ec >= SIZE) continue;
-          var p = 0, o = 0;
-          for (var k = 0; k < 5; k++) {
-            var v = board[r + dr * k][c + dc * k];
-            if (v === player) p++;
-            else if (v === opp) o++;
+          var pr = r - dr, pc = c - dc;
+          if (pr >= 0 && pr < SIZE && pc >= 0 && pc < SIZE) continue; // 不是起点
+          var cells = [];
+          var rr = r, cc = c;
+          while (inBounds(rr, cc)) {
+            cells.push([rr, cc]);
+            rr += dr; cc += dc;
           }
-          if (o === 0 && p > 0) score += WINDOW_WEIGHT[p];
-          else if (p === 0 && o > 0) score -= WINDOW_WEIGHT[o];
+          if (cells.length >= 5) lines.push(cells);
         }
       }
     }
+    return lines;
+  })();
+
+  var lineBuf = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+  function evaluateBoard(board, player) {
+    var opp = 3 - player;
+    var ownSum = 0, oppSum = 0;
+    var ownL4 = 0, ownR4 = 0, ownL3 = 0;
+    var oppL4 = 0, oppR4 = 0, oppL3 = 0;
+    for (var li = 0; li < ALL_LINES.length; li++) {
+      var cells = ALL_LINES[li];
+      var m = cells.length;
+      lineBuf[0] = 2;
+      for (var k = 0; k < m; k++) lineBuf[k + 1] = board[cells[k][0]][cells[k][1]];
+      lineBuf[m + 1] = 2;
+      var totalLen = m + 2;
+      var ownMax = 0, oppMax = 0;
+      for (var i = 0; i <= totalLen - 6; i++) {
+        var codeO = 0, codeX = 0;
+        for (var j = 0; j < 6; j++) {
+          var v = lineBuf[i + j];
+          codeO = codeO * 3 + (v === EMPTY ? 0 : (v === player ? 1 : 2));
+          codeX = codeX * 3 + (v === EMPTY ? 0 : (v === opp ? 1 : 2));
+        }
+        ownSum += EVAL6_SCORE[codeO];
+        oppSum += EVAL6_SCORE[codeX];
+        if (EVAL6_LEVEL[codeO] > ownMax) ownMax = EVAL6_LEVEL[codeO];
+        if (EVAL6_LEVEL[codeX] > oppMax) oppMax = EVAL6_LEVEL[codeX];
+      }
+      if (ownMax === 7) ownL4++; else if (ownMax === 6) ownR4++; else if (ownMax === 5) ownL3++;
+      if (oppMax === 7) oppL4++; else if (oppMax === 6) oppR4++; else if (oppMax === 5) oppL3++;
+    }
+    var score = ownSum - oppSum;
+    if (ownR4 >= 2) score += 800000;
+    else if (ownR4 >= 1 && ownL3 >= 1) score += 400000;
+    else if (ownL3 >= 2) score += 50000;
+    if (oppR4 >= 2) score -= 800000;
+    else if (oppR4 >= 1 && oppL3 >= 1) score -= 400000;
+    else if (oppL3 >= 2) score -= 50000;
     return score;
+  }
+
+  /* ---------- Zobrist 哈希与置换表 ---------- */
+
+  var ZOBRIST = (function () {
+    var table = [[], []];
+    var seed = 0x9e3779b9 | 0;
+    function rnd() {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return seed >>> 0;
+    }
+    for (var p = 0; p < 2; p++) {
+      for (var i = 0; i < SIZE * SIZE; i++) table[p][i] = rnd();
+    }
+    return table;
+  })();
+  var SIDE_KEY = [0, 0x5bd1e995, 0x1b873593];
+
+  function computeBoardHash(board) {
+    var h = 0;
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) {
+        var v = board[r][c];
+        if (v !== EMPTY) h ^= ZOBRIST[v - 1][r * SIZE + c];
+      }
+    }
+    return h >>> 0;
+  }
+
+  /* ---------- VCF 连续冲四杀搜索 ---------- */
+
+  function collectWinningCells(board, p, cells) {
+    var out = [];
+    for (var i = 0; i < cells.length; i++) {
+      if (makesFive(board, cells[i].r, cells[i].c, p)) out.push(cells[i]);
+    }
+    return out;
+  }
+
+  function vcfSearch(board, player, depth, deadline, counter) {
+    if (depth <= 0 || Date.now() > deadline || counter.nodes > 12000) return null;
+    counter.nodes++;
+    var opp = 3 - player;
+    var cells = isEmptyNear(board, 2);
+    var i;
+    // 自己能立即成五
+    for (i = 0; i < cells.length; i++) {
+      if (makesFive(board, cells[i].r, cells[i].c, player)) return cells[i];
+    }
+    // 对手已有成五点：若超过一个则无法兼顾，若只有一个只能先堵
+    var oppWins = collectWinningCells(board, opp, cells);
+    if (oppWins.length > 1) return null;
+    var cands;
+    if (oppWins.length === 1) {
+      cands = [{ r: oppWins[0].r, c: oppWins[0].c, score: 0 }];
+    } else {
+      cands = [];
+      for (i = 0; i < cells.length; i++) {
+        var sc = scorePoint(board, cells[i].r, cells[i].c, player);
+        if (sc >= 100000) cands.push({ r: cells[i].r, c: cells[i].c, score: sc });
+      }
+      cands.sort(function (a, b) { return b.score - a.score; });
+      if (cands.length > 10) cands = cands.slice(0, 10);
+    }
+    for (i = 0; i < cands.length; i++) {
+      var mv = cands[i];
+      board[mv.r][mv.c] = player;
+      try {
+        if (isWinAt(board, mv.r, mv.c, player)) return { r: mv.r, c: mv.c };
+        var cells2 = isEmptyNear(board, 2);
+        // 落子后若对手能立即成五，则此攻击不成立
+        if (collectWinningCells(board, opp, cells2).length === 0) {
+          var myThreats = collectWinningCells(board, player, cells2);
+          if (myThreats.length >= 2) return { r: mv.r, c: mv.c };
+          if (myThreats.length === 1) {
+            var blk = myThreats[0];
+            board[blk.r][blk.c] = opp;
+            try {
+              if (!isWinAt(board, blk.r, blk.c, opp)) {
+                var res = vcfSearch(board, player, depth - 2, deadline, counter);
+                if (res) return { r: mv.r, c: mv.c };
+              }
+            } finally {
+              board[blk.r][blk.c] = EMPTY;
+            }
+          }
+        }
+      } finally {
+        board[mv.r][mv.c] = EMPTY;
+      }
+    }
+    return null;
   }
 
   /* ---------- 搜索 ---------- */
 
-  function negamax(board, player, depth, alpha, beta, ctx) {
+  function moveFront(moves, r, c) {
+    for (var i = 0; i < moves.length; i++) {
+      if (moves[i].r === r && moves[i].c === c) {
+        if (i > 0) {
+          var tmp = moves[i];
+          moves.splice(i, 1);
+          moves.unshift(tmp);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function pickOrderedMoves(moves, limit, ttMove, killers) {
+    // 先按启发式截取候选集合，再只在集合内部调整顺序：
+    // 否则低排名的杀手走法被提到前面，会把原本在 top-k 内的走法挤出候选集合。
+    var arr = moves.slice(0, limit);
+    if (ttMove) moveFront(arr, ttMove.r, ttMove.c);
+    if (killers) {
+      for (var k = 0; k < killers.length; k++) {
+        var kk = killers[k];
+        if (typeof kk !== 'number' || isNaN(kk)) continue;
+        var rr = Math.floor(kk / SIZE), cc = kk % SIZE;
+        moveFront(arr, rr, cc);
+      }
+    }
+    return arr;
+  }
+
+  function negamax(board, player, depth, alpha, beta, ctx, hash) {
     ctx.nodes++;
     if ((ctx.nodes & 63) === 0 && Date.now() > ctx.deadline) throw TIMEOUT;
 
+    var key = (hash ^ SIDE_KEY[player]) >>> 0;
+    var origAlpha = alpha, origBeta = beta;
+    var ttMove = null;
+    var ttEntry = ctx.ttEnabled ? ctx.tt.get(key) : null;
+    if (ttEntry) {
+      ctx.ttHits++;
+      if (Math.abs(ttEntry.score) < WIN_SCORE - 1000) {
+        if (ttEntry.depth >= depth) {
+          if (ttEntry.flag === 0) return ttEntry.score;
+          if (ttEntry.flag === 1) { if (ttEntry.score > alpha) alpha = ttEntry.score; }
+          else if (ttEntry.flag === 2) { if (ttEntry.score < beta) beta = ttEntry.score; }
+          if (alpha >= beta) return ttEntry.score;
+        }
+        if (ttEntry.move) ttMove = ttEntry.move;
+      }
+    }
+
     if (depth === 0) return evaluateBoard(board, player);
 
-    var moves = getCandidates(board, player, ctx.branching);
-    if (moves.length === 0) return evaluateBoard(board, player);
+    var allMoves = getCandidates(board, player, 0);
+    if (allMoves.length === 0) return evaluateBoard(board, player);
+    var moves = pickOrderedMoves(allMoves, ctx.branching, ttMove, ctx.killers[depth]);
 
     var best = -Infinity;
+    var bestMove = null;
     for (var i = 0; i < moves.length; i++) {
       var m = moves[i];
+      var idx = m.r * SIZE + m.c;
       var val;
       board[m.r][m.c] = player;
+      var childHash = (hash ^ ZOBRIST[player - 1][idx]) >>> 0;
       try {
         if (isWinAt(board, m.r, m.c, player)) {
           val = WIN_SCORE - (ctx.rootDepth - depth);
         } else if (ctx.prune) {
-          val = -negamax(board, 3 - player, depth - 1, -beta, -alpha, ctx);
+          val = -negamax(board, 3 - player, depth - 1, -beta, -alpha, ctx, childHash);
         } else {
-          val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx);
+          val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx, childHash);
         }
       } finally {
         board[m.r][m.c] = EMPTY;
       }
 
-      if (val > best) best = val;
+      if (val > best) {
+        best = val;
+        bestMove = { r: m.r, c: m.c };
+      }
       if (ctx.prune) {
         if (best > alpha) alpha = best;
-        if (alpha >= beta) break;
+        if (alpha >= beta) {
+          var kd = ctx.killers[depth] || (ctx.killers[depth] = []);
+          if (kd[0] !== idx) { kd[1] = kd[0]; kd[0] = idx; }
+          break;
+        }
+      }
+    }
+
+    if (ctx.ttEnabled && Math.abs(best) < WIN_SCORE - 1000) {
+      var flag = (best <= origAlpha) ? 2 : (best >= origBeta ? 1 : 0);
+      var prev = ctx.tt.get(key);
+      if (!prev || depth >= prev.depth) {
+        if (ctx.tt.size < 200000 || prev) {
+          ctx.tt.set(key, { depth: depth, score: best, flag: flag, move: bestMove });
+        }
       }
     }
     return best;
@@ -822,11 +1056,6 @@ select:focus { border-color: var(--accent); }
     };
   }
 
-  /*
-   * 学习模式：AI 逐个模拟自己的候选走法，若走后进入一个「学习记忆中」的局面，
-   * 就预测玩家下一手落点；若该落点能形成活三及以上的威胁（评分 ≥ threshold），
-   * 就把它作为一个额外候选加入 AI 的搜索——相当于提前把这个点占了/堵了。
-   */
   function collectLearnBlocks(board, player, rootCands, branching, learn) {
     var opp = 3 - player;
     var threshold = learn.threshold || 10000;
@@ -862,9 +1091,9 @@ select:focus { border-color: var(--accent); }
 
   /**
    * 计算最佳落子
-   * options: { maxDepth, timeLimit, branching, prune, learn }
+   * options: { maxDepth, timeLimit, branching, prune, learn, vcf }
    *   learn: { active, predict(board, player), threshold } —— 学习模式钩子，可省略
-   * 返回 { r, c, label, score, depth, nodes, elapsed, candidates, learnHits?, learnBlocks? }
+   * 返回 { r, c, label, score, depth, nodes, elapsed, candidates, learnHits?, learnBlocks?, vcfWin?, ttHits? }
    */
   function chooseMove(board, player, options) {
     var opts = options || {};
@@ -880,7 +1109,7 @@ select:focus { border-color: var(--accent); }
       };
     }
 
-    var rootCands = getCandidates(board, player, Math.max(branching + 8, 12));
+    var rootCands = getCandidates(board, player, Math.max(branching * 2 + 8, 20));
 
     // 1) 能直接成五则立即落子
     for (var i = 0; i < rootCands.length; i++) {
@@ -910,15 +1139,33 @@ select:focus { border-color: var(--accent); }
       };
     }
 
+    // 3) VCF 连续冲四杀搜索（时限只用一小部分，避免拖慢正式搜索）
+    if (opts.vcf !== false && maxDepth >= 3) {
+      var vcfDeadline = Math.min(startTime + timeLimit, Date.now() + Math.min(250, Math.max(60, timeLimit * 0.3)));
+      var vcfCounter = { nodes: 0 };
+      var vcfMove = vcfSearch(board, player, opts.vcfDepth || 12, vcfDeadline, vcfCounter);
+      if (vcfMove) {
+        return {
+          r: vcfMove.r, c: vcfMove.c, label: coordName(vcfMove.r, vcfMove.c),
+          score: WIN_SCORE, depth: 0, nodes: vcfCounter.nodes, elapsed: Date.now() - startTime,
+          candidates: rootCands.slice(0, 5).map(publicCandidate),
+          vcfWin: true
+        };
+      }
+    }
+
     var ctx = {
       nodes: 0,
       branching: branching,
       deadline: startTime + timeLimit,
       rootDepth: 1,
-      prune: opts.prune !== false
+      prune: opts.prune !== false,
+      ttEnabled: opts.tt !== false,
+      tt: new Map(),
+      ttHits: 0,
+      killers: []
     };
 
-    // 学习模式：用记忆里的「玩家制胜落点」补充候选点（排在最前，便于剪枝与优先考虑）
     var learnBlocks = [];
     if (opts.learn && opts.learn.active && typeof opts.learn.predict === 'function') {
       learnBlocks = collectLearnBlocks(board, player, rootCands, branching, opts.learn);
@@ -935,10 +1182,16 @@ select:focus { border-color: var(--accent); }
     for (var lb = 0; lb < learnBlocks.length; lb++) pushCand(learnBlocks[lb]);
     var baseCands = rootCands.slice(0, branching);
     for (var bci = 0; bci < baseCands.length; bci++) pushCand(baseCands[bci]);
+    // 强制威胁点（冲四/活三）永远纳入根候选，避免被分支截断漏掉
+    for (var fc = 0; fc < rootCands.length; fc++) {
+      if (rootCands[fc].attack >= 100000 || rootCands[fc].defend >= 100000) pushCand(rootCands[fc]);
+    }
 
+    var rootHash = computeBoardHash(board);
     var bestResult = null;
     var bestDepth = 0;
     var abortedAtDepth = 0;
+    var rootDebug = [];
 
     for (var depth = 1; depth <= maxDepth; depth++) {
       ctx.rootDepth = depth;
@@ -948,14 +1201,16 @@ select:focus { border-color: var(--accent); }
         for (var k = 0; k < searchCands.length; k++) {
           var cand = searchCands[k];
           var val;
+          var idx = cand.r * SIZE + cand.c;
           board[cand.r][cand.c] = player;
+          var childHash = (rootHash ^ ZOBRIST[player - 1][idx]) >>> 0;
           try {
             if (isWinAt(board, cand.r, cand.c, player)) {
               val = WIN_SCORE;
             } else if (ctx.prune) {
-              val = -negamax(board, 3 - player, depth - 1, -Infinity, -alpha, ctx);
+              val = -negamax(board, 3 - player, depth - 1, -Infinity, -alpha, ctx, childHash);
             } else {
-              val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx);
+              val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx, childHash);
             }
           } finally {
             board[cand.r][cand.c] = EMPTY;
@@ -964,6 +1219,7 @@ select:focus { border-color: var(--accent); }
           if (!localBest || val > localBest.score) {
             localBest = { r: cand.r, c: cand.c, score: val };
           }
+          if (depth === maxDepth) rootDebug.push({ r: cand.r, c: cand.c, val: val });
           if (ctx.prune && val > alpha) alpha = val;
         }
       } catch (e) {
@@ -973,7 +1229,7 @@ select:focus { border-color: var(--accent); }
       }
       bestResult = localBest;
       bestDepth = depth;
-      if (bestResult.score >= WIN_SCORE - 100) break; // 已找到必胜走法
+      if (bestResult.score >= WIN_SCORE - 100) break;
     }
 
     if (!bestResult) {
@@ -990,6 +1246,8 @@ select:focus { border-color: var(--accent); }
       nodes: ctx.nodes,
       elapsed: Date.now() - startTime,
       aborted: abortedAtDepth > 0,
+      ttHits: ctx.ttHits,
+      rootDebug: opts.debugRoot ? rootDebug : undefined,
       candidates: rootCands.slice(0, 5).map(publicCandidate),
       learnHits: learnBlocks.length,
       learnBlocks: learnBlocks.map(function (c) {
@@ -1015,24 +1273,27 @@ select:focus { border-color: var(--accent); }
     getCandidates: getCandidates,
     evaluateBoard: evaluateBoard,
     chooseMove: chooseMove,
-    coordName: coordName
+    coordName: coordName,
+    computeBoardHash: computeBoardHash
   };
 });
 
 </script>
 <script>
 /*
- * 五子棋 AI 学习模块（纯 JavaScript，无依赖）
+ * 五子棋 AI 学习模块（纯 JavaScript，无依赖） v2
  *
  * 设计要点：
  * 1) 只学习「玩家获胜」的对局（由调用方在对局结束时判定并调用 recordWin）；
- * 2) 记忆的单位是「局面（棋盘 + 轮到玩家）→ 玩家落点」，棋盘按八种对称做规范化，
- *    因此旋转/镜像后的相同局面也能命中；
+ * 2) 两层记忆：
+ *    a) 精确局面记忆：局面（棋盘 + 轮到玩家）→ 玩家落点，棋盘按八种对称规范化；
+ *    b) 局部棋型/棋风统计：按「阶段 × 离最近棋子距离 × 该点威胁等级」统计玩家在胜局
+ *       中的落子倾向（chosen / total），用于在非相同局面下泛化预测。
  * 3) 学习数据默认只保存在内存里，刷新页面即恢复初始状态；
  *    调用方可以把它序列化后自行保存（例如浏览器 localStorage），并由玩家主动载入；
  * 4) AI 如何用：见 engine.js 的 collectLearnBlocks —— AI 会模拟自己的候选走法，
- *    若发现走完后进入一个记忆里的局面，就预测玩家下一手落点；若该落点能形成
- *    活三及以上的威胁，就把这个点加进 AI 的候选里进行封堵。
+ *    若发现走完后调用 predict 能得到玩家可能落点，且该落点能形成活三及以上的威胁，
+ *    就把这个点加进 AI 的候选里进行封堵。
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -1045,7 +1306,7 @@ select:focus { border-color: var(--accent); }
 
   var SIZE = E.SIZE;
   var EMPTY = E.EMPTY;
-  var MAX_ENTRIES = 4000;   // 记忆条目上限，超出时淘汰最早的条目
+  var MAX_ENTRIES = 4000;   // 精确记忆条目上限，超出时淘汰最早的条目
 
   /* ---------- 对称变换（8 种） ---------- */
 
@@ -1101,8 +1362,9 @@ select:focus { border-color: var(--accent); }
   function createSession() {
     return {
       wins: 0,       // 学习过的胜局数
-      order: [],     // 记忆条目的插入顺序（用于淘汰）
-      mem: {}        // key -> { w: 总权重, m: { "落点下标": 权重 } }
+      order: [],     // 精确记忆条目的插入顺序（用于淘汰）
+      mem: {},       // key -> { w: 总权重, m: { "落点下标": 权重 } }
+      feat: { total: {}, chosen: {} } // 局部棋型/棋风统计
     };
   }
 
@@ -1111,6 +1373,36 @@ select:focus { border-color: var(--accent); }
     if (threat >= 100000) return 3;     // 冲四及以上
     if (threat >= 10000) return 2;      // 活三及以上
     return 1;
+  }
+
+  function stoneCount(board) {
+    var n = 0;
+    for (var r = 0; r < SIZE; r++) {
+      for (var c = 0; c < SIZE; c++) if (board[r][c] !== EMPTY) n++;
+    }
+    return n;
+  }
+
+  function nearestStoneDist(board, r, c) {
+    var best = 99;
+    for (var rr = 0; rr < SIZE; rr++) {
+      for (var cc = 0; cc < SIZE; cc++) {
+        if (board[rr][cc] === EMPTY) continue;
+        var d = Math.max(Math.abs(rr - r), Math.abs(cc - c));
+        if (d < best) best = d;
+      }
+    }
+    return best === 99 ? 0 : Math.min(best, 3);
+  }
+
+  // 局部特征键：阶段(0开/1中/2残) | 离最近棋子距离(0..3) | 进攻威胁等级(0..3)
+  function featureKey(board, player, r, c, totalStones) {
+    var n = totalStones == null ? stoneCount(board) : totalStones;
+    var phase = n < 10 ? 0 : (n < 30 ? 1 : 2);
+    var dist = nearestStoneDist(board, r, c);
+    var sc = E.scorePoint(board, r, c, player);
+    var cat = sc >= 100000 ? 3 : (sc >= 10000 ? 2 : (sc >= 500 ? 1 : 0));
+    return phase + '|' + dist + '|' + cat;
   }
 
   /**
@@ -1122,12 +1414,14 @@ select:focus { border-color: var(--accent); }
    */
   function recordWin(session, moves, humanColor) {
     if (!session || !moves || !moves.length) return { added: 0, entries: 0, wins: session ? session.wins : 0 };
+    if (!session.feat) session.feat = { total: {}, chosen: {} };
+    if (!session.mem) session.mem = {};
+    if (!session.order) session.order = [];
     var board = E.createBoard();
     var added = 0;
     for (var i = 0; i < moves.length; i++) {
       var m = moves[i];
       if (m.p === humanColor) {
-        // 用落子前的棋盘打分：w=1 普通；w=2 活三及以上；w=3 冲四及以上；w=4 成五
         var threat = E.scorePoint(board, m.r, m.c, humanColor);
         var w = moveWeight(threat);
         var ck = canonical(board, humanColor);
@@ -1141,6 +1435,20 @@ select:focus { border-color: var(--accent); }
         entry.w += w;
         entry.m[mi] = (entry.m[mi] || 0) + w;
         added++;
+
+        // 泛化统计：先对当前局面所有候选点累加 total，再对玩家实际落点累加 chosen
+        var totalStones = stoneCount(board);
+        var cands = E.getCandidates(board, humanColor, 0);
+        var actualKey = featureKey(board, humanColor, m.r, m.c, totalStones);
+        var seenActual = false;
+        for (var ci = 0; ci < cands.length && ci < 60; ci++) {
+          var cd = cands[ci];
+          var k = featureKey(board, humanColor, cd.r, cd.c, totalStones);
+          if (cd.r === m.r && cd.c === m.c) seenActual = true;
+          session.feat.total[k] = (session.feat.total[k] || 0) + 1;
+        }
+        if (!seenActual) session.feat.total[actualKey] = (session.feat.total[actualKey] || 0) + 1;
+        session.feat.chosen[actualKey] = (session.feat.chosen[actualKey] || 0) + 1;
       }
       board[m.r][m.c] = m.p;
     }
@@ -1154,23 +1462,53 @@ select:focus { border-color: var(--accent); }
 
   /**
    * 在给定局面上预测「player（玩家）」最可能走的落点
-   * @returns { r, c, weight, total } 或 null
+   * 先查精确局面记忆；未命中时用局部棋型/棋风统计泛化排序候选点。
+   * @returns { r, c, weight, total, general? } 或 null
    */
   function predict(session, board, player) {
     if (!session || !session.mem) return null;
     var ck = canonical(board, player);
     var entry = session.mem[ck.key];
-    if (!entry || !entry.m) return null;
-    var bestIdx = -1, bestW = 0;
-    for (var k in entry.m) {
-      if (!Object.prototype.hasOwnProperty.call(entry.m, k)) continue;
-      if (entry.m[k] > bestW) { bestW = entry.m[k]; bestIdx = parseInt(k, 10); }
+    if (entry && entry.m) {
+      var bestIdx = -1, bestW = 0;
+      for (var k in entry.m) {
+        if (!Object.prototype.hasOwnProperty.call(entry.m, k)) continue;
+        if (entry.m[k] > bestW) { bestW = entry.m[k]; bestIdx = parseInt(k, 10); }
+      }
+      if (bestIdx >= 0) {
+        var rr = Math.floor(bestIdx / SIZE), cc = bestIdx % SIZE;
+        var act = invf(rr, cc, ck.t);
+        if (board[act[0]][act[1]] === EMPTY) {
+          return { r: act[0], c: act[1], weight: bestW, total: entry.w, general: false };
+        }
+      }
     }
-    if (bestIdx < 0) return null;
-    var rr = Math.floor(bestIdx / SIZE), cc = bestIdx % SIZE;
-    var act = invf(rr, cc, ck.t);
-    if (board[act[0]][act[1]] !== EMPTY) return null;
-    return { r: act[0], c: act[1], weight: bestW, total: entry.w };
+    // 泛化预测：利用局部棋型/棋风统计
+    if (!session.feat || !session.feat.chosen) return null;
+    var chosen = session.feat.chosen;
+    var totalMap = session.feat.total || {};
+    var cands = E.getCandidates(board, player, 24);
+    var totalStones = stoneCount(board);
+    var best = null;
+    for (var i = 0; i < cands.length; i++) {
+      var c = cands[i];
+      var fk = featureKey(board, player, c.r, c.c, totalStones);
+      var ch = chosen[fk] || 0;
+      if (ch <= 0) continue;
+      var tot = totalMap[fk] || ch;
+      var rate = (ch + 0.5) / (tot + 2);
+      if (!best || rate > best.rate + 1e-9 ||
+          (Math.abs(rate - best.rate) <= 1e-9 && c.score > best.score)) {
+        best = { r: c.r, c: c.c, rate: rate, chosen: ch, total: tot, score: c.score, key: fk };
+      }
+    }
+    if (!best) return null;
+    return {
+      r: best.r, c: best.c,
+      weight: Math.round(best.rate * 1000),
+      total: best.total,
+      general: true
+    };
   }
 
   function stats(session) {
@@ -1179,7 +1517,13 @@ select:focus { border-color: var(--accent); }
   }
 
   function serialize(session) {
-    return JSON.stringify({ v: 1, wins: session.wins, order: session.order, mem: session.mem });
+    return JSON.stringify({
+      v: 2,
+      wins: session.wins,
+      order: session.order,
+      mem: session.mem,
+      feat: session.feat || { total: {}, chosen: {} }
+    });
   }
 
   function deserialize(json) {
@@ -1192,6 +1536,9 @@ select:focus { border-color: var(--accent); }
       for (var i = 0; i < s.order.length; i++) {
         var k = s.order[i];
         if (obj.mem[k]) s.mem[k] = obj.mem[k];
+      }
+      if (obj.feat && obj.feat.chosen && obj.feat.total) {
+        s.feat = { chosen: obj.feat.chosen, total: obj.feat.total };
       }
       return s;
     } catch (e) {
@@ -1209,7 +1556,8 @@ select:focus { border-color: var(--accent); }
     deserialize: deserialize,
     canonical: canonical,
     tf: tf,
-    invf: invf
+    invf: invf,
+    featureKey: featureKey
   };
 });
 
@@ -1277,6 +1625,8 @@ select:focus { border-color: var(--accent); }
   var board, history, currentPlayer, humanColor, aiColor;
   var gameOver, winner, winCells;
   var aiThinking, aiTimer;
+  var aiWorker = null, aiReqSeq = 0, currentAiReq = null;
+  var WORKER_SOURCE = "/*\n * 五子棋 AI 引擎（纯 JavaScript，无依赖） v2\n * 可用环境：浏览器（window.GomokuEngine）、Node.js（module.exports）\n * 算法：棋型评分 + 6 格窗口棋型评估 + 启发式候选点生成 + Negamax + Alpha-Beta 剪枝\n *       + 迭代加深 + 搜索时限控制 + Zobrist 置换表 + 杀手启发排序 + VCF 连续冲四搜索\n */\n(function (root, factory) {\n  if (typeof module === 'object' && module.exports) {\n    module.exports = factory();\n  } else {\n    root.GomokuEngine = factory();\n  }\n})(typeof globalThis !== 'undefined' ? globalThis : this, function () {\n  'use strict';\n\n  var SIZE = 15;\n  var EMPTY = 0;\n  var BLACK = 1;\n  var WHITE = 2;\n  var WIN_SCORE = 1000000000;\n\n  var DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];\n  var TIMEOUT = { timeout: true };\n\n  /* ---------- 棋盘基础 ---------- */\n\n  function createBoard() {\n    var b = [];\n    for (var r = 0; r < SIZE; r++) {\n      var row = [];\n      for (var c = 0; c < SIZE; c++) row.push(EMPTY);\n      b.push(row);\n    }\n    return b;\n  }\n\n  function inBounds(r, c) {\n    return r >= 0 && r < SIZE && c >= 0 && c < SIZE;\n  }\n\n  function isBoardEmpty(board) {\n    for (var r = 0; r < SIZE; r++) {\n      for (var c = 0; c < SIZE; c++) {\n        if (board[r][c] !== EMPTY) return false;\n      }\n    }\n    return true;\n  }\n\n  function isBoardFull(board) {\n    for (var r = 0; r < SIZE; r++) {\n      for (var c = 0; c < SIZE; c++) {\n        if (board[r][c] === EMPTY) return false;\n      }\n    }\n    return true;\n  }\n\n  function isWinAt(board, r, c, player) {\n    if (!inBounds(r, c) || board[r][c] !== player) return false;\n    for (var d = 0; d < 4; d++) {\n      var dr = DIRS[d][0], dc = DIRS[d][1];\n      var count = 1;\n      for (var s = 1; s >= -1; s -= 2) {\n        var rr = r + dr * s, cc = c + dc * s;\n        while (inBounds(rr, cc) && board[rr][cc] === player) {\n          count++;\n          rr += dr * s;\n          cc += dc * s;\n        }\n      }\n      if (count >= 5) return true;\n    }\n    return false;\n  }\n\n  function findWinLine(board, r, c, player) {\n    if (!inBounds(r, c) || board[r][c] !== player) return null;\n    for (var d = 0; d < 4; d++) {\n      var dr = DIRS[d][0], dc = DIRS[d][1];\n      var cells = [[r, c]];\n      for (var s = 1; s >= -1; s -= 2) {\n        var rr = r + dr * s, cc = c + dc * s;\n        while (inBounds(rr, cc) && board[rr][cc] === player) {\n          cells.push([rr, cc]);\n          rr += dr * s;\n          cc += dc * s;\n        }\n      }\n      if (cells.length >= 5) {\n        cells.sort(function (a, b) {\n          return (a[0] * SIZE + a[1]) - (b[0] * SIZE + b[1]);\n        });\n        return cells;\n      }\n    }\n    return null;\n  }\n\n  /* ---------- 棋型评分 ---------- */\n\n  // 字符串中 1=己方，0=空位，2=对手或棋盘边界\n  var POINT_PATTERNS = [\n    [/11111/, 10000000],                              // 五连\n    [/011110/, 1000000],                              // 活四\n    [/11110|01111|11011|10111|11101/, 100000],        // 冲四 / 跳四\n    [/01110|010110|011010/, 10000],                   // 活三\n    [/11100|00111|11010|01011|10110|01101|10011|11001|10101/, 1000], // 眠三\n    [/00110|01100|01010|010010|001100/, 500],         // 活二\n    [/0110|0100|0010/, 100],                          // 眠二\n    [/01|10/, 10]                                     // 单子\n  ];\n\n  function bestPointPattern(s) {\n    for (var i = 0; i < POINT_PATTERNS.length; i++) {\n      if (POINT_PATTERNS[i][0].test(s)) return POINT_PATTERNS[i][1];\n    }\n    return 0;\n  }\n\n  /* 假设 player 在 (r,c) 落子后，该点在四个方向上的棋型分之和，并对双威胁额外加分 */\n  function scorePoint(board, r, c, player) {\n    var total = 0;\n    var fours = 0, threes = 0;\n    for (var d = 0; d < 4; d++) {\n      var dr = DIRS[d][0], dc = DIRS[d][1];\n      var s = '';\n      for (var k = -4; k <= 4; k++) {\n        if (k === 0) { s += '1'; continue; }\n        var rr = r + dr * k, cc = c + dc * k;\n        if (!inBounds(rr, cc)) { s += '2'; continue; }\n        var v = board[rr][cc];\n        if (v === EMPTY) s += '0';\n        else if (v === player) s += '1';\n        else s += '2';\n      }\n      var ds = bestPointPattern(s);\n      total += ds;\n      if (ds >= 100000) fours++;\n      else if (ds >= 10000) threes++;\n    }\n    // 双四、四三、双活三都属于强制威胁，单点评分中显式体现\n    if (fours >= 2) total += 300000;\n    else if (fours >= 1 && threes >= 1) total += 150000;\n    else if (threes >= 2) total += 30000;\n    return total;\n  }\n\n  function makesFive(board, r, c, player) {\n    if (!inBounds(r, c) || board[r][c] !== EMPTY) return false;\n    board[r][c] = player;\n    var win = isWinAt(board, r, c, player);\n    board[r][c] = EMPTY;\n    return win;\n  }\n\n  /* ---------- 候选点生成 ---------- */\n\n  function isEmptyNear(board, radius) {\n    var mark = new Uint8Array(SIZE * SIZE);\n    var hasStone = false;\n    for (var r = 0; r < SIZE; r++) {\n      for (var c = 0; c < SIZE; c++) {\n        if (board[r][c] === EMPTY) continue;\n        hasStone = true;\n        for (var dr = -radius; dr <= radius; dr++) {\n          var rr = r + dr;\n          if (rr < 0 || rr >= SIZE) continue;\n          for (var dc = -radius; dc <= radius; dc++) {\n            var cc = c + dc;\n            if (cc < 0 || cc >= SIZE) continue;\n            if (board[rr][cc] === EMPTY) mark[rr * SIZE + cc] = 1;\n          }\n        }\n      }\n    }\n    var list = [];\n    if (!hasStone) { list.push({ r: 7, c: 7 }); return list; }\n    for (var i = 0; i < mark.length; i++) {\n      if (mark[i]) list.push({ r: Math.floor(i / SIZE), c: i % SIZE });\n    }\n    return list;\n  }\n\n  function getCandidates(board, player, limit) {\n    if (isBoardEmpty(board)) {\n      return [{ r: 7, c: 7, attack: 0, defend: 0, score: 0 }];\n    }\n    var opp = 3 - player;\n    var cells = isEmptyNear(board, 3);\n    var list = [];\n    for (var i = 0; i < cells.length; i++) {\n      var r2 = cells[i].r, c2 = cells[i].c;\n      var attack = scorePoint(board, r2, c2, player);\n      var defend = scorePoint(board, r2, c2, opp);\n      list.push({\n        r: r2,\n        c: c2,\n        attack: attack,\n        defend: defend,\n        score: attack + defend * 0.9\n      });\n    }\n    list.sort(function (a, b) { return b.score - a.score; });\n    if (limit && limit > 0) list = list.slice(0, limit);\n    return list;\n  }\n\n  /* ---------- 局面评估 ---------- */\n\n  // 预计算 6 格窗口的三进制编码 -> 棋型分/等级\n  // 字符含义：1=己方，0=空位，2=对手或棋盘边界\n  var EVAL6_SCORE = new Int32Array(729);\n  var EVAL6_LEVEL = new Int8Array(729);\n  (function () {\n    for (var code = 0; code < 729; code++) {\n      var x = code, s = '';\n      for (var i = 0; i < 6; i++) { s = (x % 3) + s; x = Math.floor(x / 3); }\n      var score = 0, level = 0;\n      if (/11111/.test(s)) { score = 10000000; level = 8; }              // 五连\n      else if (s === '011110') { score = 1000000; level = 7; }           // 活四\n      else if (/11011|10111|11101|11110|01111/.test(s)) { score = 100000; level = 6; } // 冲四/跳四\n      else if (/01110|010110|011010/.test(s)) { score = 10000; level = 5; }          // 活三\n      else if (/11100|00111|11010|01011|10110|01101|10011|11001|10101/.test(s)) { score = 1000; level = 4; } // 眠三\n      else if (/00110|01100|01010|010010|001100|011000|000110|010100|001010/.test(s)) { score = 500; level = 3; } // 活二\n      else if (/011|110|101|1001|0100|0010/.test(s)) { score = 100; level = 2; }     // 眠二\n      else if (/01|10/.test(s)) { score = 10; level = 1; }                           // 单子\n      EVAL6_SCORE[code] = score;\n      EVAL6_LEVEL[code] = level;\n    }\n  })();\n\n  // 预生成所有横、竖、两条对角线上的长度 >= 5 的线\n  var ALL_LINES = (function () {\n    var lines = [];\n    for (var d = 0; d < 4; d++) {\n      var dr = DIRS[d][0], dc = DIRS[d][1];\n      for (var r = 0; r < SIZE; r++) {\n        for (var c = 0; c < SIZE; c++) {\n          var pr = r - dr, pc = c - dc;\n          if (pr >= 0 && pr < SIZE && pc >= 0 && pc < SIZE) continue; // 不是起点\n          var cells = [];\n          var rr = r, cc = c;\n          while (inBounds(rr, cc)) {\n            cells.push([rr, cc]);\n            rr += dr; cc += dc;\n          }\n          if (cells.length >= 5) lines.push(cells);\n        }\n      }\n    }\n    return lines;\n  })();\n\n  var lineBuf = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];\n\n  function evaluateBoard(board, player) {\n    var opp = 3 - player;\n    var ownSum = 0, oppSum = 0;\n    var ownL4 = 0, ownR4 = 0, ownL3 = 0;\n    var oppL4 = 0, oppR4 = 0, oppL3 = 0;\n    for (var li = 0; li < ALL_LINES.length; li++) {\n      var cells = ALL_LINES[li];\n      var m = cells.length;\n      lineBuf[0] = 2;\n      for (var k = 0; k < m; k++) lineBuf[k + 1] = board[cells[k][0]][cells[k][1]];\n      lineBuf[m + 1] = 2;\n      var totalLen = m + 2;\n      var ownMax = 0, oppMax = 0;\n      for (var i = 0; i <= totalLen - 6; i++) {\n        var codeO = 0, codeX = 0;\n        for (var j = 0; j < 6; j++) {\n          var v = lineBuf[i + j];\n          codeO = codeO * 3 + (v === EMPTY ? 0 : (v === player ? 1 : 2));\n          codeX = codeX * 3 + (v === EMPTY ? 0 : (v === opp ? 1 : 2));\n        }\n        ownSum += EVAL6_SCORE[codeO];\n        oppSum += EVAL6_SCORE[codeX];\n        if (EVAL6_LEVEL[codeO] > ownMax) ownMax = EVAL6_LEVEL[codeO];\n        if (EVAL6_LEVEL[codeX] > oppMax) oppMax = EVAL6_LEVEL[codeX];\n      }\n      if (ownMax === 7) ownL4++; else if (ownMax === 6) ownR4++; else if (ownMax === 5) ownL3++;\n      if (oppMax === 7) oppL4++; else if (oppMax === 6) oppR4++; else if (oppMax === 5) oppL3++;\n    }\n    var score = ownSum - oppSum;\n    if (ownR4 >= 2) score += 800000;\n    else if (ownR4 >= 1 && ownL3 >= 1) score += 400000;\n    else if (ownL3 >= 2) score += 50000;\n    if (oppR4 >= 2) score -= 800000;\n    else if (oppR4 >= 1 && oppL3 >= 1) score -= 400000;\n    else if (oppL3 >= 2) score -= 50000;\n    return score;\n  }\n\n  /* ---------- Zobrist 哈希与置换表 ---------- */\n\n  var ZOBRIST = (function () {\n    var table = [[], []];\n    var seed = 0x9e3779b9 | 0;\n    function rnd() {\n      seed ^= seed << 13;\n      seed ^= seed >>> 17;\n      seed ^= seed << 5;\n      return seed >>> 0;\n    }\n    for (var p = 0; p < 2; p++) {\n      for (var i = 0; i < SIZE * SIZE; i++) table[p][i] = rnd();\n    }\n    return table;\n  })();\n  var SIDE_KEY = [0, 0x5bd1e995, 0x1b873593];\n\n  function computeBoardHash(board) {\n    var h = 0;\n    for (var r = 0; r < SIZE; r++) {\n      for (var c = 0; c < SIZE; c++) {\n        var v = board[r][c];\n        if (v !== EMPTY) h ^= ZOBRIST[v - 1][r * SIZE + c];\n      }\n    }\n    return h >>> 0;\n  }\n\n  /* ---------- VCF 连续冲四杀搜索 ---------- */\n\n  function collectWinningCells(board, p, cells) {\n    var out = [];\n    for (var i = 0; i < cells.length; i++) {\n      if (makesFive(board, cells[i].r, cells[i].c, p)) out.push(cells[i]);\n    }\n    return out;\n  }\n\n  function vcfSearch(board, player, depth, deadline, counter) {\n    if (depth <= 0 || Date.now() > deadline || counter.nodes > 12000) return null;\n    counter.nodes++;\n    var opp = 3 - player;\n    var cells = isEmptyNear(board, 2);\n    var i;\n    // 自己能立即成五\n    for (i = 0; i < cells.length; i++) {\n      if (makesFive(board, cells[i].r, cells[i].c, player)) return cells[i];\n    }\n    // 对手已有成五点：若超过一个则无法兼顾，若只有一个只能先堵\n    var oppWins = collectWinningCells(board, opp, cells);\n    if (oppWins.length > 1) return null;\n    var cands;\n    if (oppWins.length === 1) {\n      cands = [{ r: oppWins[0].r, c: oppWins[0].c, score: 0 }];\n    } else {\n      cands = [];\n      for (i = 0; i < cells.length; i++) {\n        var sc = scorePoint(board, cells[i].r, cells[i].c, player);\n        if (sc >= 100000) cands.push({ r: cells[i].r, c: cells[i].c, score: sc });\n      }\n      cands.sort(function (a, b) { return b.score - a.score; });\n      if (cands.length > 10) cands = cands.slice(0, 10);\n    }\n    for (i = 0; i < cands.length; i++) {\n      var mv = cands[i];\n      board[mv.r][mv.c] = player;\n      try {\n        if (isWinAt(board, mv.r, mv.c, player)) return { r: mv.r, c: mv.c };\n        var cells2 = isEmptyNear(board, 2);\n        // 落子后若对手能立即成五，则此攻击不成立\n        if (collectWinningCells(board, opp, cells2).length === 0) {\n          var myThreats = collectWinningCells(board, player, cells2);\n          if (myThreats.length >= 2) return { r: mv.r, c: mv.c };\n          if (myThreats.length === 1) {\n            var blk = myThreats[0];\n            board[blk.r][blk.c] = opp;\n            try {\n              if (!isWinAt(board, blk.r, blk.c, opp)) {\n                var res = vcfSearch(board, player, depth - 2, deadline, counter);\n                if (res) return { r: mv.r, c: mv.c };\n              }\n            } finally {\n              board[blk.r][blk.c] = EMPTY;\n            }\n          }\n        }\n      } finally {\n        board[mv.r][mv.c] = EMPTY;\n      }\n    }\n    return null;\n  }\n\n  /* ---------- 搜索 ---------- */\n\n  function moveFront(moves, r, c) {\n    for (var i = 0; i < moves.length; i++) {\n      if (moves[i].r === r && moves[i].c === c) {\n        if (i > 0) {\n          var tmp = moves[i];\n          moves.splice(i, 1);\n          moves.unshift(tmp);\n        }\n        return true;\n      }\n    }\n    return false;\n  }\n\n  function pickOrderedMoves(moves, limit, ttMove, killers) {\n    // 先按启发式截取候选集合，再只在集合内部调整顺序：\n    // 否则低排名的杀手走法被提到前面，会把原本在 top-k 内的走法挤出候选集合。\n    var arr = moves.slice(0, limit);\n    if (ttMove) moveFront(arr, ttMove.r, ttMove.c);\n    if (killers) {\n      for (var k = 0; k < killers.length; k++) {\n        var kk = killers[k];\n        if (typeof kk !== 'number' || isNaN(kk)) continue;\n        var rr = Math.floor(kk / SIZE), cc = kk % SIZE;\n        moveFront(arr, rr, cc);\n      }\n    }\n    return arr;\n  }\n\n  function negamax(board, player, depth, alpha, beta, ctx, hash) {\n    ctx.nodes++;\n    if ((ctx.nodes & 63) === 0 && Date.now() > ctx.deadline) throw TIMEOUT;\n\n    var key = (hash ^ SIDE_KEY[player]) >>> 0;\n    var origAlpha = alpha, origBeta = beta;\n    var ttMove = null;\n    var ttEntry = ctx.ttEnabled ? ctx.tt.get(key) : null;\n    if (ttEntry) {\n      ctx.ttHits++;\n      if (Math.abs(ttEntry.score) < WIN_SCORE - 1000) {\n        if (ttEntry.depth >= depth) {\n          if (ttEntry.flag === 0) return ttEntry.score;\n          if (ttEntry.flag === 1) { if (ttEntry.score > alpha) alpha = ttEntry.score; }\n          else if (ttEntry.flag === 2) { if (ttEntry.score < beta) beta = ttEntry.score; }\n          if (alpha >= beta) return ttEntry.score;\n        }\n        if (ttEntry.move) ttMove = ttEntry.move;\n      }\n    }\n\n    if (depth === 0) return evaluateBoard(board, player);\n\n    var allMoves = getCandidates(board, player, 0);\n    if (allMoves.length === 0) return evaluateBoard(board, player);\n    var moves = pickOrderedMoves(allMoves, ctx.branching, ttMove, ctx.killers[depth]);\n\n    var best = -Infinity;\n    var bestMove = null;\n    for (var i = 0; i < moves.length; i++) {\n      var m = moves[i];\n      var idx = m.r * SIZE + m.c;\n      var val;\n      board[m.r][m.c] = player;\n      var childHash = (hash ^ ZOBRIST[player - 1][idx]) >>> 0;\n      try {\n        if (isWinAt(board, m.r, m.c, player)) {\n          val = WIN_SCORE - (ctx.rootDepth - depth);\n        } else if (ctx.prune) {\n          val = -negamax(board, 3 - player, depth - 1, -beta, -alpha, ctx, childHash);\n        } else {\n          val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx, childHash);\n        }\n      } finally {\n        board[m.r][m.c] = EMPTY;\n      }\n\n      if (val > best) {\n        best = val;\n        bestMove = { r: m.r, c: m.c };\n      }\n      if (ctx.prune) {\n        if (best > alpha) alpha = best;\n        if (alpha >= beta) {\n          var kd = ctx.killers[depth] || (ctx.killers[depth] = []);\n          if (kd[0] !== idx) { kd[1] = kd[0]; kd[0] = idx; }\n          break;\n        }\n      }\n    }\n\n    if (ctx.ttEnabled && Math.abs(best) < WIN_SCORE - 1000) {\n      var flag = (best <= origAlpha) ? 2 : (best >= origBeta ? 1 : 0);\n      var prev = ctx.tt.get(key);\n      if (!prev || depth >= prev.depth) {\n        if (ctx.tt.size < 200000 || prev) {\n          ctx.tt.set(key, { depth: depth, score: best, flag: flag, move: bestMove });\n        }\n      }\n    }\n    return best;\n  }\n\n  function coordName(r, c) {\n    return String.fromCharCode(65 + c) + (SIZE - r);\n  }\n\n  function publicCandidate(m) {\n    return {\n      r: m.r,\n      c: m.c,\n      label: coordName(m.r, m.c),\n      attack: m.attack,\n      defend: m.defend,\n      score: Math.round(m.score)\n    };\n  }\n\n  function collectLearnBlocks(board, player, rootCands, branching, learn) {\n    var opp = 3 - player;\n    var threshold = learn.threshold || 10000;\n    var pool = rootCands.slice(0, Math.min(rootCands.length, Math.max(branching, 8)));\n    var out = [];\n    var seen = {};\n    for (var i = 0; i < pool.length; i++) {\n      var c = pool[i];\n      board[c.r][c.c] = player;\n      try {\n        var pred = learn.predict(board, opp);\n        if (pred && inBounds(pred.r, pred.c) && board[pred.r][pred.c] === EMPTY) {\n          var threat = scorePoint(board, pred.r, pred.c, opp);\n          if (threat >= threshold) {\n            var idx = pred.r * SIZE + pred.c;\n            if (!seen[idx]) {\n              seen[idx] = 1;\n              out.push({\n                r: pred.r, c: pred.c,\n                attack: 0, defend: 0,\n                score: Math.round(threat * 1.9),\n                learnBlock: true, threat: threat\n              });\n            }\n          }\n        }\n      } finally {\n        board[c.r][c.c] = EMPTY;\n      }\n    }\n    return out;\n  }\n\n  /**\n   * 计算最佳落子\n   * options: { maxDepth, timeLimit, branching, prune, learn, vcf }\n   *   learn: { active, predict(board, player), threshold } —— 学习模式钩子，可省略\n   * 返回 { r, c, label, score, depth, nodes, elapsed, candidates, learnHits?, learnBlocks?, vcfWin?, ttHits? }\n   */\n  function chooseMove(board, player, options) {\n    var opts = options || {};\n    var maxDepth = opts.maxDepth || 2;\n    var branching = opts.branching || 8;\n    var timeLimit = opts.timeLimit || 1000;\n    var startTime = Date.now();\n\n    if (isBoardEmpty(board)) {\n      return {\n        r: 7, c: 7, label: coordName(7, 7), score: 0,\n        depth: 0, nodes: 0, elapsed: 0, candidates: []\n      };\n    }\n\n    var rootCands = getCandidates(board, player, Math.max(branching * 2 + 8, 20));\n\n    // 1) 能直接成五则立即落子\n    for (var i = 0; i < rootCands.length; i++) {\n      if (makesFive(board, rootCands[i].r, rootCands[i].c, player)) {\n        return {\n          r: rootCands[i].r, c: rootCands[i].c, label: coordName(rootCands[i].r, rootCands[i].c),\n          score: WIN_SCORE, depth: 0, nodes: 0, elapsed: Date.now() - startTime,\n          candidates: rootCands.slice(0, 5).map(publicCandidate),\n          winNow: true\n        };\n      }\n    }\n\n    // 2) 对手下一步能成五则必须堵\n    var oppWin = null;\n    for (var j = 0; j < rootCands.length; j++) {\n      if (makesFive(board, rootCands[j].r, rootCands[j].c, 3 - player)) {\n        if (!oppWin || rootCands[j].score > oppWin.score) oppWin = rootCands[j];\n      }\n    }\n    if (oppWin) {\n      return {\n        r: oppWin.r, c: oppWin.c, label: coordName(oppWin.r, oppWin.c),\n        score: WIN_SCORE, depth: 0, nodes: 0, elapsed: Date.now() - startTime,\n        candidates: rootCands.slice(0, 5).map(publicCandidate),\n        blocked: true\n      };\n    }\n\n    // 3) VCF 连续冲四杀搜索（时限只用一小部分，避免拖慢正式搜索）\n    if (opts.vcf !== false && maxDepth >= 3) {\n      var vcfDeadline = Math.min(startTime + timeLimit, Date.now() + Math.min(250, Math.max(60, timeLimit * 0.3)));\n      var vcfCounter = { nodes: 0 };\n      var vcfMove = vcfSearch(board, player, opts.vcfDepth || 12, vcfDeadline, vcfCounter);\n      if (vcfMove) {\n        return {\n          r: vcfMove.r, c: vcfMove.c, label: coordName(vcfMove.r, vcfMove.c),\n          score: WIN_SCORE, depth: 0, nodes: vcfCounter.nodes, elapsed: Date.now() - startTime,\n          candidates: rootCands.slice(0, 5).map(publicCandidate),\n          vcfWin: true\n        };\n      }\n    }\n\n    var ctx = {\n      nodes: 0,\n      branching: branching,\n      deadline: startTime + timeLimit,\n      rootDepth: 1,\n      prune: opts.prune !== false,\n      ttEnabled: opts.tt !== false,\n      tt: new Map(),\n      ttHits: 0,\n      killers: []\n    };\n\n    var learnBlocks = [];\n    if (opts.learn && opts.learn.active && typeof opts.learn.predict === 'function') {\n      learnBlocks = collectLearnBlocks(board, player, rootCands, branching, opts.learn);\n    }\n\n    var searchCands = [];\n    var seenCand = {};\n    function pushCand(cd) {\n      var key = cd.r * SIZE + cd.c;\n      if (seenCand[key]) return;\n      seenCand[key] = 1;\n      searchCands.push(cd);\n    }\n    for (var lb = 0; lb < learnBlocks.length; lb++) pushCand(learnBlocks[lb]);\n    var baseCands = rootCands.slice(0, branching);\n    for (var bci = 0; bci < baseCands.length; bci++) pushCand(baseCands[bci]);\n    // 强制威胁点（冲四/活三）永远纳入根候选，避免被分支截断漏掉\n    for (var fc = 0; fc < rootCands.length; fc++) {\n      if (rootCands[fc].attack >= 100000 || rootCands[fc].defend >= 100000) pushCand(rootCands[fc]);\n    }\n\n    var rootHash = computeBoardHash(board);\n    var bestResult = null;\n    var bestDepth = 0;\n    var abortedAtDepth = 0;\n    var rootDebug = [];\n\n    for (var depth = 1; depth <= maxDepth; depth++) {\n      ctx.rootDepth = depth;\n      var alpha = -Infinity;\n      var localBest = null;\n      try {\n        for (var k = 0; k < searchCands.length; k++) {\n          var cand = searchCands[k];\n          var val;\n          var idx = cand.r * SIZE + cand.c;\n          board[cand.r][cand.c] = player;\n          var childHash = (rootHash ^ ZOBRIST[player - 1][idx]) >>> 0;\n          try {\n            if (isWinAt(board, cand.r, cand.c, player)) {\n              val = WIN_SCORE;\n            } else if (ctx.prune) {\n              val = -negamax(board, 3 - player, depth - 1, -Infinity, -alpha, ctx, childHash);\n            } else {\n              val = -negamax(board, 3 - player, depth - 1, -Infinity, Infinity, ctx, childHash);\n            }\n          } finally {\n            board[cand.r][cand.c] = EMPTY;\n          }\n\n          if (!localBest || val > localBest.score) {\n            localBest = { r: cand.r, c: cand.c, score: val };\n          }\n          if (depth === maxDepth) rootDebug.push({ r: cand.r, c: cand.c, val: val });\n          if (ctx.prune && val > alpha) alpha = val;\n        }\n      } catch (e) {\n        if (e !== TIMEOUT) throw e;\n        abortedAtDepth = depth;\n        break;\n      }\n      bestResult = localBest;\n      bestDepth = depth;\n      if (bestResult.score >= WIN_SCORE - 100) break;\n    }\n\n    if (!bestResult) {\n      bestResult = { r: searchCands[0].r, c: searchCands[0].c, score: searchCands[0].score };\n      bestDepth = 1;\n    }\n\n    return {\n      r: bestResult.r,\n      c: bestResult.c,\n      label: coordName(bestResult.r, bestResult.c),\n      score: bestResult.score,\n      depth: bestDepth,\n      nodes: ctx.nodes,\n      elapsed: Date.now() - startTime,\n      aborted: abortedAtDepth > 0,\n      ttHits: ctx.ttHits,\n      rootDebug: opts.debugRoot ? rootDebug : undefined,\n      candidates: rootCands.slice(0, 5).map(publicCandidate),\n      learnHits: learnBlocks.length,\n      learnBlocks: learnBlocks.map(function (c) {\n        return { r: c.r, c: c.c, label: coordName(c.r, c.c), threat: c.threat };\n      })\n    };\n  }\n\n  return {\n    SIZE: SIZE,\n    EMPTY: EMPTY,\n    BLACK: BLACK,\n    WHITE: WHITE,\n    WIN_SCORE: WIN_SCORE,\n    createBoard: createBoard,\n    inBounds: inBounds,\n    isBoardEmpty: isBoardEmpty,\n    isBoardFull: isBoardFull,\n    isWinAt: isWinAt,\n    findWinLine: findWinLine,\n    makesFive: makesFive,\n    scorePoint: scorePoint,\n    getCandidates: getCandidates,\n    evaluateBoard: evaluateBoard,\n    chooseMove: chooseMove,\n    coordName: coordName,\n    computeBoardHash: computeBoardHash\n  };\n});\n\n/*\n * 五子棋 AI 学习模块（纯 JavaScript，无依赖） v2\n *\n * 设计要点：\n * 1) 只学习「玩家获胜」的对局（由调用方在对局结束时判定并调用 recordWin）；\n * 2) 两层记忆：\n *    a) 精确局面记忆：局面（棋盘 + 轮到玩家）→ 玩家落点，棋盘按八种对称规范化；\n *    b) 局部棋型/棋风统计：按「阶段 × 离最近棋子距离 × 该点威胁等级」统计玩家在胜局\n *       中的落子倾向（chosen / total），用于在非相同局面下泛化预测。\n * 3) 学习数据默认只保存在内存里，刷新页面即恢复初始状态；\n *    调用方可以把它序列化后自行保存（例如浏览器 localStorage），并由玩家主动载入；\n * 4) AI 如何用：见 engine.js 的 collectLearnBlocks —— AI 会模拟自己的候选走法，\n *    若发现走完后调用 predict 能得到玩家可能落点，且该落点能形成活三及以上的威胁，\n *    就把这个点加进 AI 的候选里进行封堵。\n */\n(function (root, factory) {\n  if (typeof module === 'object' && module.exports) {\n    module.exports = factory(require('./engine.js'));\n  } else {\n    root.GomokuLearning = factory(root.GomokuEngine);\n  }\n})(typeof globalThis !== 'undefined' ? globalThis : this, function (E) {\n  'use strict';\n\n  var SIZE = E.SIZE;\n  var EMPTY = E.EMPTY;\n  var MAX_ENTRIES = 4000;   // 精确记忆条目上限，超出时淘汰最早的条目\n\n  /* ---------- 对称变换（8 种） ---------- */\n\n  // 把原坐标 (r,c) 经变换 t 映射到新坐标：先左右镜像（t&4），再顺时针旋转 (t&3) 次\n  function tf(r, c, t) {\n    var n = SIZE - 1;\n    var rr = r, cc = c;\n    if (t & 4) cc = n - cc;\n    var k = t & 3;\n    for (var i = 0; i < k; i++) {\n      var tmp = rr;\n      rr = cc;\n      cc = n - tmp;\n    }\n    return [rr, cc];\n  }\n\n  // tf 的逆变换：把变换后的坐标还原成原坐标\n  function invf(r, c, t) {\n    var n = SIZE - 1;\n    var rr = r, cc = c;\n    var k = t & 3;\n    for (var i = 0; i < k; i++) {\n      var tmp = rr;\n      rr = n - cc;\n      cc = tmp;\n    }\n    if (t & 4) cc = n - cc;\n    return [rr, cc];\n  }\n\n  /* 把棋盘 + 当前落子方转换成规范键（取 8 种对称里字符串最小的一个），返回 { key, t } */\n  function canonical(board, player) {\n    var best = null;\n    var bestT = 0;\n    var n = SIZE * SIZE;\n    for (var t = 0; t < 8; t++) {\n      var arr = new Array(n);\n      for (var r = 0; r < SIZE; r++) {\n        for (var c = 0; c < SIZE; c++) {\n          var p = tf(r, c, t);\n          arr[p[0] * SIZE + p[1]] = board[r][c];\n        }\n      }\n      var s = arr.join('');\n      if (best === null || s < best) { best = s; bestT = t; }\n    }\n    return { key: player + ':' + best, t: bestT };\n  }\n\n  /* ---------- 学习数据 ---------- */\n\n  function createSession() {\n    return {\n      wins: 0,       // 学习过的胜局数\n      order: [],     // 精确记忆条目的插入顺序（用于淘汰）\n      mem: {},       // key -> { w: 总权重, m: { \"落点下标\": 权重 } }\n      feat: { total: {}, chosen: {} } // 局部棋型/棋风统计\n    };\n  }\n\n  function moveWeight(threat) {\n    if (threat >= 10000000) return 4;   // 成五\n    if (threat >= 100000) return 3;     // 冲四及以上\n    if (threat >= 10000) return 2;      // 活三及以上\n    return 1;\n  }\n\n  function stoneCount(board) {\n    var n = 0;\n    for (var r = 0; r < SIZE; r++) {\n      for (var c = 0; c < SIZE; c++) if (board[r][c] !== EMPTY) n++;\n    }\n    return n;\n  }\n\n  function nearestStoneDist(board, r, c) {\n    var best = 99;\n    for (var rr = 0; rr < SIZE; rr++) {\n      for (var cc = 0; cc < SIZE; cc++) {\n        if (board[rr][cc] === EMPTY) continue;\n        var d = Math.max(Math.abs(rr - r), Math.abs(cc - c));\n        if (d < best) best = d;\n      }\n    }\n    return best === 99 ? 0 : Math.min(best, 3);\n  }\n\n  // 局部特征键：阶段(0开/1中/2残) | 离最近棋子距离(0..3) | 进攻威胁等级(0..3)\n  function featureKey(board, player, r, c, totalStones) {\n    var n = totalStones == null ? stoneCount(board) : totalStones;\n    var phase = n < 10 ? 0 : (n < 30 ? 1 : 2);\n    var dist = nearestStoneDist(board, r, c);\n    var sc = E.scorePoint(board, r, c, player);\n    var cat = sc >= 100000 ? 3 : (sc >= 10000 ? 2 : (sc >= 500 ? 1 : 0));\n    return phase + '|' + dist + '|' + cat;\n  }\n\n  /**\n   * 从一局玩家获胜的棋中学习\n   * @param session  学习数据\n   * @param moves    完整着法记录 [{r,c,p}, ...]\n   * @param humanColor 玩家执子颜色（1 黑 / 2 白）\n   * 返回 { added, entries, wins }\n   */\n  function recordWin(session, moves, humanColor) {\n    if (!session || !moves || !moves.length) return { added: 0, entries: 0, wins: session ? session.wins : 0 };\n    if (!session.feat) session.feat = { total: {}, chosen: {} };\n    if (!session.mem) session.mem = {};\n    if (!session.order) session.order = [];\n    var board = E.createBoard();\n    var added = 0;\n    for (var i = 0; i < moves.length; i++) {\n      var m = moves[i];\n      if (m.p === humanColor) {\n        var threat = E.scorePoint(board, m.r, m.c, humanColor);\n        var w = moveWeight(threat);\n        var ck = canonical(board, humanColor);\n        var tm = tf(m.r, m.c, ck.t);\n        var mi = tm[0] * SIZE + tm[1];\n        var entry = session.mem[ck.key];\n        if (!entry) {\n          entry = session.mem[ck.key] = { w: 0, m: {} };\n          session.order.push(ck.key);\n        }\n        entry.w += w;\n        entry.m[mi] = (entry.m[mi] || 0) + w;\n        added++;\n\n        // 泛化统计：先对当前局面所有候选点累加 total，再对玩家实际落点累加 chosen\n        var totalStones = stoneCount(board);\n        var cands = E.getCandidates(board, humanColor, 0);\n        var actualKey = featureKey(board, humanColor, m.r, m.c, totalStones);\n        var seenActual = false;\n        for (var ci = 0; ci < cands.length && ci < 60; ci++) {\n          var cd = cands[ci];\n          var k = featureKey(board, humanColor, cd.r, cd.c, totalStones);\n          if (cd.r === m.r && cd.c === m.c) seenActual = true;\n          session.feat.total[k] = (session.feat.total[k] || 0) + 1;\n        }\n        if (!seenActual) session.feat.total[actualKey] = (session.feat.total[actualKey] || 0) + 1;\n        session.feat.chosen[actualKey] = (session.feat.chosen[actualKey] || 0) + 1;\n      }\n      board[m.r][m.c] = m.p;\n    }\n    session.wins++;\n    while (session.order.length > MAX_ENTRIES) {\n      var oldKey = session.order.shift();\n      delete session.mem[oldKey];\n    }\n    return { added: added, entries: session.order.length, wins: session.wins };\n  }\n\n  /**\n   * 在给定局面上预测「player（玩家）」最可能走的落点\n   * 先查精确局面记忆；未命中时用局部棋型/棋风统计泛化排序候选点。\n   * @returns { r, c, weight, total, general? } 或 null\n   */\n  function predict(session, board, player) {\n    if (!session || !session.mem) return null;\n    var ck = canonical(board, player);\n    var entry = session.mem[ck.key];\n    if (entry && entry.m) {\n      var bestIdx = -1, bestW = 0;\n      for (var k in entry.m) {\n        if (!Object.prototype.hasOwnProperty.call(entry.m, k)) continue;\n        if (entry.m[k] > bestW) { bestW = entry.m[k]; bestIdx = parseInt(k, 10); }\n      }\n      if (bestIdx >= 0) {\n        var rr = Math.floor(bestIdx / SIZE), cc = bestIdx % SIZE;\n        var act = invf(rr, cc, ck.t);\n        if (board[act[0]][act[1]] === EMPTY) {\n          return { r: act[0], c: act[1], weight: bestW, total: entry.w, general: false };\n        }\n      }\n    }\n    // 泛化预测：利用局部棋型/棋风统计\n    if (!session.feat || !session.feat.chosen) return null;\n    var chosen = session.feat.chosen;\n    var totalMap = session.feat.total || {};\n    var cands = E.getCandidates(board, player, 24);\n    var totalStones = stoneCount(board);\n    var best = null;\n    for (var i = 0; i < cands.length; i++) {\n      var c = cands[i];\n      var fk = featureKey(board, player, c.r, c.c, totalStones);\n      var ch = chosen[fk] || 0;\n      if (ch <= 0) continue;\n      var tot = totalMap[fk] || ch;\n      var rate = (ch + 0.5) / (tot + 2);\n      if (!best || rate > best.rate + 1e-9 ||\n          (Math.abs(rate - best.rate) <= 1e-9 && c.score > best.score)) {\n        best = { r: c.r, c: c.c, rate: rate, chosen: ch, total: tot, score: c.score, key: fk };\n      }\n    }\n    if (!best) return null;\n    return {\n      r: best.r, c: best.c,\n      weight: Math.round(best.rate * 1000),\n      total: best.total,\n      general: true\n    };\n  }\n\n  function stats(session) {\n    if (!session) return { wins: 0, entries: 0 };\n    return { wins: session.wins, entries: session.order.length };\n  }\n\n  function serialize(session) {\n    return JSON.stringify({\n      v: 2,\n      wins: session.wins,\n      order: session.order,\n      mem: session.mem,\n      feat: session.feat || { total: {}, chosen: {} }\n    });\n  }\n\n  function deserialize(json) {\n    try {\n      var obj = typeof json === 'string' ? JSON.parse(json) : json;\n      if (!obj || typeof obj !== 'object' || !obj.mem || !obj.order) return createSession();\n      var s = createSession();\n      s.wins = obj.wins | 0;\n      s.order = obj.order.slice(0, MAX_ENTRIES);\n      for (var i = 0; i < s.order.length; i++) {\n        var k = s.order[i];\n        if (obj.mem[k]) s.mem[k] = obj.mem[k];\n      }\n      if (obj.feat && obj.feat.chosen && obj.feat.total) {\n        s.feat = { chosen: obj.feat.chosen, total: obj.feat.total };\n      }\n      return s;\n    } catch (e) {\n      return createSession();\n    }\n  }\n\n  return {\n    MAX_ENTRIES: MAX_ENTRIES,\n    createSession: createSession,\n    recordWin: recordWin,\n    predict: predict,\n    stats: stats,\n    serialize: serialize,\n    deserialize: deserialize,\n    canonical: canonical,\n    tf: tf,\n    invf: invf,\n    featureKey: featureKey\n  };\n});\n\n/* Web Worker 核心：在后台线程中运行 AI 搜索，避免阻塞界面。\n * 依赖全局 GomokuEngine 与 GomokuLearning（单文件版由 build.js 内联，多文件版由 worker.js importScripts）。 */\n(function () {\n  'use strict';\n\n  self.onmessage = function (ev) {\n    var d = ev.data || {};\n    try {\n      var E = self.GomokuEngine;\n      var L = self.GomokuLearning;\n      if (!E) throw new Error('GomokuEngine 未加载');\n      var opts = d.opts || {};\n      if (d.learnSession && L) {\n        var sess = d.learnSession;\n        opts.learn = d.learnActive ? {\n          active: true,\n          threshold: 10000,\n          predict: function (bd, player) { return L.predict(sess, bd, player); }\n        } : null;\n      } else {\n        opts.learn = null;\n      }\n      var res = E.chooseMove(d.board, d.player, opts);\n      self.postMessage({ id: d.id, result: res });\n    } catch (err) {\n      self.postMessage({ id: d.id, error: String(err && err.message || err) });\n    }\n  };\n})();\n";
   var epoch = 0;
   var lastAiResult = null;
   var hover = null;
@@ -1714,6 +2064,90 @@ select:focus { border-color: var(--accent); }
     return null;
   }
 
+  function snapshotBoard() {
+    var copy = [];
+    for (var r = 0; r < SIZE; r++) copy.push(board[r].slice());
+    return copy;
+  }
+
+  function stopWorker() {
+    if (aiWorker) {
+      try { aiWorker.terminate(); } catch (e) { /* ignore */ }
+      aiWorker = null;
+    }
+    currentAiReq = null;
+  }
+
+  function syncEngineOptions(req) {
+    var learn = req.learnActive && L && req.sessionAtCall;
+    return {
+      maxDepth: req.preset.maxDepth,
+      branching: req.preset.branching,
+      timeLimit: req.preset.timeLimit,
+      learn: learn ? {
+        active: true,
+        threshold: 10000,
+        predict: function (bd, player) { return L.predict(req.sessionAtCall, bd, player); }
+      } : null
+    };
+  }
+
+  function finishAI(res, myEpoch, t0) {
+    if (myEpoch !== epoch) return;
+    if (!res || board[res.r][res.c] !== EMPTY) res = fallbackMove();
+
+    aiThinking = false;
+    currentAiReq = null;
+    if (!res) { render(); return; }
+
+    res.wallMs = Math.round(performance.now() - t0);
+    lastAiResult = res;
+    place(res.r, res.c, aiColor);
+  }
+
+  function runAISync(req) {
+    if (req.epoch !== epoch) return;
+    var res = null;
+    try {
+      res = E.chooseMove(req.board, req.player, syncEngineOptions(req));
+    } catch (err) {
+      res = null;
+    }
+    finishAI(res, req.epoch, req.t0);
+  }
+
+  function onWorkerMessage(ev) {
+    var d = ev.data || {};
+    if (!currentAiReq || d.id !== currentAiReq.id) return;
+    var req = currentAiReq;
+    if (d.error) { runAISync(req); return; }
+    finishAI(d.result, req.epoch, req.t0);
+  }
+
+  function onWorkerFailure() {
+    if (!currentAiReq) return;
+    var req = currentAiReq;
+    aiWorker = null;
+    runAISync(req);
+  }
+
+  function startWorkerIfNeeded() {
+    if (aiWorker) return aiWorker;
+    try {
+      if (WORKER_SOURCE) {
+        var blob = new Blob([WORKER_SOURCE], { type: 'text/javascript' });
+        aiWorker = new Worker(URL.createObjectURL(blob));
+      } else {
+        aiWorker = new Worker('worker.js');
+      }
+      aiWorker.onmessage = onWorkerMessage;
+      aiWorker.onerror = onWorkerFailure;
+    } catch (e) {
+      aiWorker = null;
+    }
+    return aiWorker;
+  }
+
   function scheduleAI() {
     if (gameOver || currentPlayer !== aiColor) return;
     aiThinking = true;
@@ -1726,39 +2160,43 @@ select:focus { border-color: var(--accent); }
 
       var preset = DIFFICULTY[difficultySel.value] || DIFFICULTY.normal;
       var t0 = performance.now();
-      var res = null;
       var learnActive = !!(L && learnSession && learnToggle.checked && L.stats(learnSession).entries > 0);
-      var sessionAtCall = learnSession;
-      try {
-        res = E.chooseMove(board, aiColor, {
-          maxDepth: preset.maxDepth,
-          branching: preset.branching,
-          timeLimit: preset.timeLimit,
-          learn: learnActive ? {
-            active: true,
-            threshold: 10000,
-            predict: function (bd, player) { return L.predict(sessionAtCall, bd, player); }
-          } : null
-        });
-      } catch (err) {
-        res = null;
+      var req = {
+        id: ++aiReqSeq,
+        epoch: myEpoch,
+        t0: t0,
+        preset: { maxDepth: preset.maxDepth, branching: preset.branching, timeLimit: preset.timeLimit },
+        board: snapshotBoard(),
+        player: aiColor,
+        learnActive: learnActive,
+        sessionAtCall: learnActive ? learnSession : null
+      };
+      var w = startWorkerIfNeeded();
+      if (w) {
+        currentAiReq = req;
+        try {
+          w.postMessage({
+            id: req.id,
+            board: req.board,
+            player: req.player,
+            opts: { maxDepth: req.preset.maxDepth, branching: req.preset.branching, timeLimit: req.preset.timeLimit },
+            learnActive: req.learnActive,
+            learnSession: req.sessionAtCall
+          });
+        } catch (err) {
+          aiWorker = null;
+          runAISync(req);
+        }
+      } else {
+        runAISync(req);
       }
-      if (myEpoch !== epoch) return;
-      if (!res || board[res.r][res.c] !== EMPTY) res = fallbackMove();
-
-      aiThinking = false;
-      if (!res) { render(); return; }
-
-      res.wallMs = Math.round(performance.now() - t0);
-      lastAiResult = res;
-      place(res.r, res.c, aiColor);
-      // 仅人机交替，落子后轮到玩家，不需要再次调度 AI
     }, 110);
   }
 
   function newGame() {
     epoch++;
     if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    stopWorker();
 
     board = E.createBoard();
     history = [];
@@ -1788,6 +2226,7 @@ select:focus { border-color: var(--accent); }
 
     epoch++;
     if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    stopWorker();
 
     var keep = history.slice(0, idx);
     board = E.createBoard();
